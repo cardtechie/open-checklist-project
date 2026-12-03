@@ -20,6 +20,7 @@ import argparse
 import fnmatch
 import ipaddress
 import json
+import os
 import re
 import subprocess
 import sys
@@ -29,7 +30,11 @@ from urllib.parse import urlparse
 
 import yaml
 
+from data_symlinks import find_symlinks
+
 DEFAULT_REPO = "cardtechie/open-checklist-project"
+# How many symlink paths one not-ready reason names before it counts the rest.
+SYMLINK_REASON_LIMIT = 5
 WORK_ORDER_TYPE = "Work Order"
 DISCOVER_MARKER = "<!-- ocp-discover:v1 -->"
 DISCOVER_STOP_MARKER = "<!-- ocp-discover-stop:v1 -->"
@@ -188,26 +193,15 @@ def own_set_dirs(data_dir, set_id, reserved_canonical):
     is what lets the checker run from the set's own PR branch. An unreadable,
     malformed or non-mapping `set.yaml`, or one with no UUID yet, is not owned.
 
-    Ownership is confined to the real data tree: a genre directory, set directory or
-    `set.yaml` that is a symlink, or one that resolves outside `data_dir`, is never
-    owned. Otherwise a branch could alias `data/<genre>/<set_id>` to another in-tree
-    directory holding the reserved UUID and hide that UUID from the collision check.
+    Symlinks are not handled here: `check()` rejects any symlink under `data/` before
+    it calls this, so the tree it reads holds none.
     """
     if not (set_id and reserved_canonical):
         return set()
-    root = Path(data_dir).resolve()
     owned = set()
     for d in set_dirs(data_dir, set_id):
-        set_yaml = d / "set.yaml"
-        if d.parent.is_symlink() or d.is_symlink() or set_yaml.is_symlink():
-            continue
-        resolved = d.resolve()
-        if not resolved.is_relative_to(root) or resolved == root:
-            continue
-        if not set_yaml.resolve().is_relative_to(resolved):
-            continue
         try:
-            data = yaml.safe_load(set_yaml.read_text(errors="replace"))
+            data = yaml.safe_load((d / "set.yaml").read_text(errors="replace"))
         except (OSError, yaml.YAMLError, ValueError, TypeError, OverflowError, RecursionError):
             continue
         if not isinstance(data, dict):
@@ -219,94 +213,35 @@ def own_set_dirs(data_dir, set_id, reserved_canonical):
         if not isinstance(value, str) or not UUID_TEXT_RE.fullmatch(value):
             continue
         if str(uuidlib.UUID(value)) == reserved_canonical:
-            owned.add(d.resolve())
+            owned.add(d)
     return owned
-
-
-def walk_data_tree(root):
-    """Walk `root` once, following directory symlinks, and return what it holds.
-
-    `Path.rglob()` does not descend through a directory symlink, so an alias such as
-    `data/<genre>/other -> <owned set dir>` would never be visited. This walk follows
-    them, entering each real directory once (which also breaks symlink cycles), and
-    records every entry by its PHYSICAL location — its real parent directory plus
-    its own name — so the result does not depend on which path reached it.
-
-    A directory symlink whose target resolves outside `root` is recorded in
-    `dir_links` but never descended into: a branch must not be able to make the
-    checker enumerate (or hang on) files outside the data tree.
-
-    Returns `(yaml_files, dir_links)`: `yaml_files` is a list of
-    `(physical, path)` for every `*.y*ml` entry, and `dir_links` a list of
-    `(physical, target)` for every directory symlink.
-    """
-    seen = set()
-    yaml_files, dir_links = [], []
-    try:
-        root_real = Path(root).resolve(strict=True)
-    except (OSError, RuntimeError):
-        return yaml_files, dir_links
-    stack = [Path(root)]
-    while stack:
-        d = stack.pop()
-        try:
-            real = d.resolve(strict=True)
-            if real in seen:
-                continue
-            seen.add(real)
-            entries = sorted(d.iterdir())
-        except (OSError, RuntimeError):
-            continue
-        for p in entries:
-            try:
-                if p.is_dir():
-                    if p.is_symlink():
-                        target = p.resolve()
-                        dir_links.append((real / p.name, target))
-                        if not target.is_relative_to(root_real):
-                            continue
-                    stack.append(p)
-                elif fnmatch.fnmatch(p.name, "*.y*ml"):
-                    yaml_files.append((real / p.name, p))
-            except (OSError, RuntimeError):
-                continue
-    return yaml_files, dir_links
 
 
 def existing_uuids(data_dir, exclude_dirs=()):
     """Every `uuid:` value committed anywhere under data/ (lower-cased).
 
-    Files under any directory in `exclude_dirs` (resolved paths) are skipped, but
-    only when the file's own directory entry sits inside that directory and the file
-    also resolves inside it. A symlink elsewhere under data/ never hides the UUID it
-    exposes: a file symlink pointing into an excluded directory is read, and a
-    directory symlink outside an excluded directory that resolves into it — or to
-    one of its ancestors — cancels that exclusion outright. A symlink inside an
-    excluded directory that escapes it is read too.
+    Files under any directory in `exclude_dirs` are skipped; the reserved UUID anywhere
+    else is still found. `check()` rejects any symlink under `data/` before it calls
+    this, so the plain walk never meets one.
     """
     found = set()
     root = Path(data_dir)
     if not root.is_dir():
         return found
-    yaml_files, dir_links = walk_data_tree(root)
-    excluded = [Path(d).resolve() for d in exclude_dirs]
-    excluded = [
-        d for d in excluded
-        if not any(not physical.is_relative_to(d)
-                   and (target.is_relative_to(d) or d.is_relative_to(target))
-                   for physical, target in dir_links)
-    ]
-    for physical, path in yaml_files:
-        if excluded:
-            resolved = path.resolve()
-            if any(physical.is_relative_to(d) and resolved.is_relative_to(d)
-                   for d in excluded):
-                continue
-        try:
-            text = path.read_text(errors="replace")
-        except OSError:
+    excluded = [Path(d) for d in exclude_dirs]
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames.sort()
+        d = Path(dirpath)
+        if any(d.is_relative_to(x) for x in excluded):
             continue
-        found.update(m.lower() for m in UUID_IN_YAML_RE.findall(text))
+        for name in sorted(filenames):
+            if not fnmatch.fnmatch(name, "*.y*ml"):
+                continue
+            try:
+                text = (d / name).read_text(errors="replace")
+            except OSError:
+                continue
+            found.update(m.lower() for m in UUID_IN_YAML_RE.findall(text))
     return found
 
 
@@ -600,6 +535,15 @@ def check(payload, data_dir="data"):
     if issue_type_name(issue) != WORK_ORDER_TYPE:
         reasons.append(f"issue type is not '{WORK_ORDER_TYPE}' (got: {issue_type_name(issue)})")
 
+    # Any symlink under data/ is an error, so the data tree is not scanned for
+    # collisions: nothing is read through a link, and the verdict is not ready anyway.
+    symlinks = find_symlinks(data_dir)
+    if symlinks:
+        listed = ", ".join(str(p) for p in symlinks[:SYMLINK_REASON_LIMIT])
+        more = len(symlinks) - SYMLINK_REASON_LIMIT
+        reasons.append(f"symlink under {data_dir}/ ({len(symlinks)} found; not allowed): {listed}"
+                       + (f", and {more} more" if more > 0 else ""))
+
     # 3 is validated before 2: deciding whether an existing set directory is the work
     # order's own output needs the reserved UUID. Reasons keep their original order.
     # Reserved set UUID: present, a valid UUID, not already used.
@@ -637,7 +581,7 @@ def check(payload, data_dir="data"):
         reasons.append(f"set_id {set_id!r} has surrounding whitespace")
     elif not SLUG_RE.match(set_id):
         reasons.append(f"set_id '{set_id}' is not a lowercase slug")
-    elif set_id in existing_set_ids(data_dir):
+    elif not symlinks and set_id in existing_set_ids(data_dir):
         # Run from the set's own PR branch, the set's directory already exists. It is
         # not a collision only when exactly one directory of that name exists and its
         # set.yaml carries the reserved UUID (#121). A second directory with the same
@@ -645,13 +589,13 @@ def check(payload, data_dir="data"):
         # nothing is owned, so the UUID check below reports that reuse as well.
         dirs = set_dirs(data_dir, set_id)
         owned = own_set_dirs(data_dir, set_id, canonical)
-        if len(dirs) != 1 or dirs[0].resolve() not in owned:
+        if len(dirs) != 1 or dirs[0] not in owned:
             owned = set()
             reasons.append(f"set_id '{set_id}' already has a data directory")
 
     # 3. The UUID collision check skips the work order's own set directories only; the
     # reserved UUID anywhere else is still a collision.
-    if canonical is not None and canonical in existing_uuids(data_dir, exclude_dirs=owned):
+    if canonical is not None and not symlinks and canonical in existing_uuids(data_dir, exclude_dirs=owned):
         uuid_reasons.append(f"Reserved set UUID {reserved} is already used under {data_dir}/")
     reasons.extend(uuid_reasons)
 

@@ -1,0 +1,1 @@
+- **[Issue #129]** Reject any symlink under data/ in the work-order checker and validate.py instead of following some.
