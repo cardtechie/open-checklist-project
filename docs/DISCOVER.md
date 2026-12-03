@@ -108,6 +108,20 @@ gh workflow run reserve-work-order.yml --repo cardtechie/open-checklist-project 
   -f issue_number=<n> -f api_lookup=absent
 ```
 
+To reserve every open Work Order that is not reserved yet, dispatch with no inputs:
+
+```bash
+gh workflow run reserve-work-order.yml --repo cardtechie/open-checklist-project
+```
+
+With `issue_number` empty the workflow pages all open issues, skips pull requests,
+keeps only Work Orders, and reserves each one whose identity fields are still empty. It
+has no API lookup behind it, so, like the issue-event runs, it reserves `set_id` (and a
+body-recorded UUID) and never mints; Discover still reserves the UUID after its lookup.
+It is idempotent: an already-reserved Work Order gets no field write and no comment, so a
+second run changes nothing. Supplying `api_lookup` or `api_set_uuid` without an
+`issue_number` fails the run.
+
 Find that run (`gh run list --workflow reserve-work-order.yml --repo
 cardtechie/open-checklist-project --limit 5`) and wait for it to finish in the
 foreground (`gh run watch <run-id> --repo cardtechie/open-checklist-project`). Then read

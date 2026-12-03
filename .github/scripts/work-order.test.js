@@ -464,3 +464,79 @@ test('reserveIdentity lookup-run write after a stop notes that it supersedes the
   assert.ok(created[0][1].body.startsWith(wo.RESERVE_MARKER));
   assert.match(created[0][1].body, /Supersedes the earlier/);
 });
+
+// --- backfillWorkOrders (#117) ---
+function pagedGithub(issues) {
+  const seen = [];
+  return {
+    seen,
+    paginate: async (fn, params) => { seen.push(params); return issues; },
+    rest: { issues: { listForRepo: () => {} } },
+  };
+}
+const wo1 = (n) => ({ number: n, title: `[Work Order] Set ${n}`, body: '', labels: [{ name: 'work-order' }] });
+
+test('backfillWorkOrders skips pull requests and non-work-orders, reserves the rest', async () => {
+  const github = pagedGithub([
+    wo1(1),
+    { ...wo1(2), pull_request: {} },
+    { number: 3, title: 'plain issue', body: '', labels: [] },
+    wo1(4),
+  ]);
+  const reserved = [];
+  const reserve = async ({ issue }) => { reserved.push(issue.number); return { action: 'write' }; };
+  const s = await wo.backfillWorkOrders({ github, context, core, reserve });
+  assert.deepEqual(reserved, [1, 4]);
+  assert.equal(s.reserved, 2);
+  assert.equal(github.seen[0].state, 'open');
+});
+
+test('backfillWorkOrders counts noop as skipped and stop/held as held', async () => {
+  const github = pagedGithub([wo1(1), wo1(2), wo1(3)]);
+  const actions = { 1: 'noop', 2: 'stop', 3: 'held' };
+  const reserve = async ({ issue }) => ({ action: actions[issue.number] });
+  const s = await wo.backfillWorkOrders({ github, context, core, reserve });
+  assert.equal(s.skipped, 1);
+  assert.equal(s.held, 2);
+});
+
+test('backfillWorkOrders does not stop on one failure and reports it', async () => {
+  const github = pagedGithub([wo1(1), wo1(2), wo1(3)]);
+  const reserve = async ({ issue }) => {
+    if (issue.number === 2) throw new Error('boom');
+    return { action: 'write' };
+  };
+  const s = await wo.backfillWorkOrders({ github, context, core, reserve });
+  assert.equal(s.reserved, 2);
+  assert.equal(s.failed, 1);
+  assert.deepEqual(s.failedIssues, [2]);
+});
+
+test('backfillWorkOrders is idempotent: a second run over reserved state writes nothing', async () => {
+  const gh = stubGithub();
+  let pinned = [];
+  gh.request = async (route, params) => {
+    gh.calls.push([route, params]);
+    if (route.startsWith('GET')) return { data: pinned };
+    pinned = params.issue_field_values.map((v) => ({ issue_field_id: v.field_id, value: v.value }));
+    return { data: {} };
+  };
+  gh.rest.issues.listForRepo = () => {};
+  gh.paginate = async (fn) => (fn === gh.rest.issues.listForRepo ? [issue77] : []);
+  const first = await wo.backfillWorkOrders({ github: gh, context, core });
+  assert.equal(first.reserved, 1);
+  const writesAfterFirst = gh.calls.filter(([r]) => r.startsWith('POST') || r === 'createComment').length;
+  const second = await wo.backfillWorkOrders({ github: gh, context, core });
+  assert.equal(second.reserved, 0);
+  assert.equal(second.skipped, 1);
+  const writesAfterSecond = gh.calls.filter(([r]) => r.startsWith('POST') || r === 'createComment').length;
+  assert.equal(writesAfterSecond, writesAfterFirst);
+});
+
+test('backfillWorkOrders honors pagination across pages (paginate result is used whole)', async () => {
+  const many = Array.from({ length: 250 }, (_, i) => wo1(i + 1));
+  const github = pagedGithub(many);
+  const s = await wo.backfillWorkOrders({ github, context, core, reserve: async () => ({ action: 'write' }) });
+  assert.equal(s.reserved, 250);
+  assert.equal(github.seen[0].per_page, 100);
+});

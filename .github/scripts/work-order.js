@@ -393,6 +393,36 @@ async function reserveIdentity({
   return plan;
 }
 
+// Sweep every open Work Order and reserve the identity fields that are still empty.
+// This is the no-input workflow_dispatch backfill (#117). It behaves like an issue-event
+// run: no apiLookup or apiUuid, so it reserves set_id and a body-recorded UUID and never
+// mints (minting without a lookup could pin a fresh UUID for a set the API already
+// holds). Idempotency comes from reserveIdentity: an already-pinned issue plans a noop,
+// which writes no field and no comment. One failing issue is recorded and the sweep
+// continues. `reserve` is injectable for tests.
+async function backfillWorkOrders({ github, context, core, reserve = reserveIdentity }) {
+  const { owner, repo } = context.repo;
+  const issues = await github.paginate(github.rest.issues.listForRepo, {
+    owner, repo, state: 'open', per_page: 100,
+  });
+  const summary = { reserved: 0, skipped: 0, held: 0, failed: 0, failedIssues: [] };
+  for (const issue of issues) {
+    if (issue.pull_request || !isWorkOrder(issue)) continue;
+    try {
+      const res = await reserve({ github, context, core, issue });
+      const action = res && res.action;
+      if (action === 'write') summary.reserved += 1;
+      else if (action === 'stop' || action === 'held') summary.held += 1;
+      else summary.skipped += 1;
+    } catch (err) {
+      summary.failed += 1;
+      summary.failedIssues.push(issue.number);
+      core.warning(`#${issue.number}: reservation failed: ${err && err.message ? err.message : err}`);
+    }
+  }
+  return summary;
+}
+
 module.exports = {
   F_SETID,
   F_UUID,
@@ -412,4 +442,5 @@ module.exports = {
   planIdentity,
   identityValues,
   reserveIdentity,
+  backfillWorkOrders,
 };
