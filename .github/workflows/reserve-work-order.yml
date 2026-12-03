@@ -19,7 +19,8 @@ name: Reserve work-order identity
 # identity fields are still empty. It has no API lookup behind it, so it behaves like an
 # issue-event run: it reserves set_id (and a body-recorded UUID) and never mints. It is
 # idempotent: an already-reserved work order is skipped with no field write and no
-# comment, so running it again changes nothing.
+# comment, so running it again changes nothing. It re-reads each issue just before
+# reserving it, so an issue closed or relabelled mid-sweep is left alone.
 #
 # The logic lives in .github/scripts/work-order.js.
 
@@ -66,6 +67,12 @@ jobs:
         ((github.event.action == 'opened' || github.event.action == 'typed') &&
          !github.event.issue.type)))
     runs-on: ubuntu-latest
+    # One run per issue at a time. A backfill has its own 'backfill' group, so it is NOT
+    # serialized with a per-issue run on the same issue; the two can overlap. That is
+    # tolerated, not prevented: both reserve only set_id and a body-recorded UUID, which
+    # are deterministic, so the field writes agree, and the worst case is a duplicate
+    # reserve comment. Folding the backfill into one shared group would make GitHub drop
+    # all but one pending per-issue run, which is worse.
     concurrency:
       group: reserve-work-order-${{ github.event.issue.number || inputs.issue_number || 'backfill' }}
       cancel-in-progress: false

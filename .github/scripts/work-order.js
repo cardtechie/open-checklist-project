@@ -399,7 +399,8 @@ async function reserveIdentity({
 // mints (minting without a lookup could pin a fresh UUID for a set the API already
 // holds). Idempotency comes from reserveIdentity: an already-pinned issue plans a noop,
 // which writes no field and no comment. One failing issue is recorded and the sweep
-// continues. `reserve` is injectable for tests.
+// continues. Each issue is re-read just before it is reserved, so a close or relabel after
+// the list request is honored. `reserve` is injectable for tests.
 async function backfillWorkOrders({ github, context, core, reserve = reserveIdentity }) {
   const { owner, repo } = context.repo;
   const issues = await github.paginate(github.rest.issues.listForRepo, {
@@ -409,7 +410,16 @@ async function backfillWorkOrders({ github, context, core, reserve = reserveIden
   for (const issue of issues) {
     if (issue.pull_request || !isWorkOrder(issue)) continue;
     try {
-      const res = await reserve({ github, context, core, issue });
+      // The list is a snapshot, and a sweep can run for a while: an issue may be closed,
+      // or lose its work-order label/type, after the list returned. Re-read it and
+      // reserve against the current object, as the single-issue path does.
+      const current = (await github.rest.issues.get({ owner, repo, issue_number: issue.number })).data;
+      if (current.pull_request || current.state !== 'open' || !isWorkOrder(current)) {
+        core.notice(`#${issue.number} is no longer an open work order; nothing to reserve.`);
+        summary.skipped += 1;
+        continue;
+      }
+      const res = await reserve({ github, context, core, issue: current });
       const action = res && res.action;
       if (action === 'write') summary.reserved += 1;
       else if (action === 'stop' || action === 'held') summary.held += 1;

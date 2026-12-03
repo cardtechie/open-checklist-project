@@ -468,10 +468,17 @@ test('reserveIdentity lookup-run write after a stop notes that it supersedes the
 // --- backfillWorkOrders (#117) ---
 function pagedGithub(issues) {
   const seen = [];
+  const current = Object.fromEntries(issues.map((i) => [i.number, { ...i, state: 'open' }]));
   return {
     seen,
+    current,
     paginate: async (fn, params) => { seen.push(params); return issues; },
-    rest: { issues: { listForRepo: () => {} } },
+    rest: {
+      issues: {
+        listForRepo: () => {},
+        get: async ({ issue_number }) => ({ data: current[issue_number] }),
+      },
+    },
   };
 }
 const wo1 = (n) => ({ number: n, title: `[Work Order] Set ${n}`, body: '', labels: [{ name: 'work-order' }] });
@@ -489,6 +496,22 @@ test('backfillWorkOrders skips pull requests and non-work-orders, reserves the r
   assert.deepEqual(reserved, [1, 4]);
   assert.equal(s.reserved, 2);
   assert.equal(github.seen[0].state, 'open');
+});
+
+test('backfillWorkOrders revalidates each issue just before reserving it', async () => {
+  const github = pagedGithub([wo1(1), wo1(2), wo1(3), wo1(4)]);
+  // After the list returned: #1 was closed, #2 lost its label, #3 became a PR, #4 changed title.
+  github.current[1].state = 'closed';
+  github.current[2].labels = [];
+  github.current[3].pull_request = {};
+  github.current[4].title = '[Work Order] Renamed';
+  const reserved = [];
+  const reserve = async ({ issue }) => { reserved.push(issue); return { action: 'write' }; };
+  const s = await wo.backfillWorkOrders({ github, context, core, reserve });
+  assert.deepEqual(reserved.map((i) => i.number), [4]);
+  assert.equal(reserved[0].title, '[Work Order] Renamed');
+  assert.equal(s.reserved, 1);
+  assert.equal(s.skipped, 3);
 });
 
 test('backfillWorkOrders counts noop as skipped and stop/held as held', async () => {
@@ -522,6 +545,7 @@ test('backfillWorkOrders is idempotent: a second run over reserved state writes 
     return { data: {} };
   };
   gh.rest.issues.listForRepo = () => {};
+  gh.rest.issues.get = async () => ({ data: { ...issue77, state: 'open' } });
   gh.paginate = async (fn) => (fn === gh.rest.issues.listForRepo ? [issue77] : []);
   const first = await wo.backfillWorkOrders({ github: gh, context, core });
   assert.equal(first.reserved, 1);
