@@ -16,6 +16,8 @@ from pathlib import Path
 import yaml
 import jsonschema
 
+from data_symlinks import find_symlinks
+
 SCHEMA_DIR = Path("schemas")
 DATA_DIR = Path("data")
 
@@ -329,6 +331,17 @@ def main(argv):
     }
 
     rep = Report()
+
+    # The catalog has no legitimate use for a symlink under data/, so any one is an
+    # error and the tree is not read: nothing is validated through a link.
+    for link in find_symlinks(data_dir):
+        rep.err(str(data_dir / link), "symlinks are not allowed under data/")
+    if rep.errors:
+        print(f"\n❌ {len(rep.errors)} validation error(s):")
+        for e in rep.errors:
+            print(f"  - {e}")
+        return 1
+
     set_dirs = sorted({p.parent for p in data_dir.rglob("set.yaml")})
     if not set_dirs:
         print(f"no sets found under {data_dir}")

@@ -67,6 +67,11 @@ class CheckWorkOrderTests(unittest.TestCase):
     def run_check(self, payload):
         return cwo.check(payload, self.data)
 
+    def assertSymlinkRejected(self, verdict, path_fragment):
+        self.assertFalse(verdict["ready"])
+        self.assertTrue(any("symlink under" in r and path_fragment in r for r in verdict["reasons"]),
+                        f"symlink reason for {path_fragment!r} not in {verdict['reasons']}")
+
     def assertNotReady(self, verdict, fragment):
         self.assertFalse(verdict["ready"])
         self.assertTrue(any(fragment in r for r in verdict["reasons"]),
@@ -182,24 +187,22 @@ class CheckWorkOrderTests(unittest.TestCase):
         self.assertNotReady(v, "already has a data directory")
         self.assertNotReady(v, "already used")
 
-    def test_symlinked_set_dir_is_not_owned(self):
-        # A branch aliasing data/<genre>/<set_id> to another in-tree set directory
-        # that holds the reserved UUID must not hide that UUID.
+    def test_symlinked_set_dir_is_rejected(self):
+        # Aliasing data/<genre>/<set_id> to another in-tree set directory is a symlink
+        # under data/, and any symlink there is an error.
         other = self.own_set_dir(set_id="other-set")
         (self.data / "football" / "2025-panini-prizm-draft-picks").symlink_to(
             other, target_is_directory=True)
-        v = self.run_check(ready_payload())
-        self.assertNotReady(v, "already has a data directory")
-        self.assertNotReady(v, "already used")
+        self.assertSymlinkRejected(self.run_check(ready_payload()),
+                                   "football/2025-panini-prizm-draft-picks")
 
-    def test_symlinked_set_yaml_is_not_owned(self):
+    def test_symlinked_set_yaml_is_rejected(self):
         other = self.own_set_dir(set_id="other-set")
         d = self.data / "football" / "2025-panini-prizm-draft-picks"
         d.mkdir(parents=True)
         (d / "set.yaml").symlink_to(other / "set.yaml")
-        v = self.run_check(ready_payload())
-        self.assertNotReady(v, "already has a data directory")
-        self.assertNotReady(v, "already used")
+        self.assertSymlinkRejected(self.run_check(ready_payload()),
+                                   "2025-panini-prizm-draft-picks/set.yaml")
 
     def test_own_set_dir_with_invalid_reserved_uuid_is_collision(self):
         self.own_set_dir()
@@ -216,42 +219,60 @@ class CheckWorkOrderTests(unittest.TestCase):
         self.assertNotReady(v, "already used")
         self.assertFalse(any("already has a data directory" in r for r in v["reasons"]))
 
-    def test_symlink_into_own_set_dir_still_collides(self):
-        # A YAML file outside the owned directory that is a symlink into it must
-        # not be skipped: it exposes the reserved UUID somewhere else under data/.
+    def test_file_symlink_into_own_set_dir_is_rejected(self):
         own = self.own_set_dir()
         d = self.data / "football" / "other-set"
         d.mkdir(parents=True)
         (d / "alias.yaml").symlink_to(own / "set.yaml")
-        v = self.run_check(ready_payload())
-        self.assertNotReady(v, "already used")
-        self.assertFalse(any("already has a data directory" in r for r in v["reasons"]))
+        self.assertSymlinkRejected(self.run_check(ready_payload()), "other-set/alias.yaml")
 
-    def test_directory_symlink_into_own_set_dir_still_collides(self):
-        # rglob() does not descend through a directory symlink, so an alias of the
-        # owned directory elsewhere under data/ must still expose the reserved UUID.
+    def test_directory_symlink_into_own_set_dir_is_rejected(self):
         own = self.own_set_dir()
         (self.data / "football" / "other-set").symlink_to(own, target_is_directory=True)
-        v = self.run_check(ready_payload())
-        self.assertNotReady(v, "already used")
-        self.assertFalse(any("already has a data directory" in r for r in v["reasons"]))
+        self.assertSymlinkRejected(self.run_check(ready_payload()), "football/other-set")
 
     def test_directory_symlink_cycle_does_not_hang(self):
         self.own_set_dir()
         (self.data / "football" / "loop").symlink_to(self.data, target_is_directory=True)
-        v = self.run_check(ready_payload())
-        self.assertNotReady(v, "already used")
+        self.assertSymlinkRejected(self.run_check(ready_payload()), "football/loop")
 
-    def test_directory_symlink_outside_data_root_is_not_followed(self):
-        # A directory symlink whose target lies outside data/ must not be walked:
-        # the reserved UUID sitting out there is not committed set data.
+    def test_directory_symlink_outside_data_root_is_rejected_not_read(self):
+        # The target lies outside data/: it is rejected like any other symlink, and
+        # nothing out there is read, so the reserved UUID sitting in it is not reported.
         self.own_set_dir()
         outside = Path(self._tmp.name) / "outside"
         outside.mkdir()
         (outside / "set.yaml").write_text(f"uuid: {UUID}\n")
         (self.data / "football" / "escape").symlink_to(outside, target_is_directory=True)
         v = self.run_check(ready_payload())
-        self.assertTrue(v["ready"], v["reasons"])
+        self.assertSymlinkRejected(v, "football/escape")
+        self.assertFalse(any("already used" in r for r in v["reasons"]), v["reasons"])
+
+    def test_dangling_symlink_is_rejected(self):
+        (self.data / "football" / "gone.yaml").symlink_to(self.data / "missing.yaml")
+        self.assertSymlinkRejected(self.run_check(ready_payload()), "football/gone.yaml")
+
+    def test_symlinked_data_dir_is_rejected(self):
+        real = Path(self._tmp.name) / "real-data"
+        real.mkdir()
+        link = Path(self._tmp.name) / "linked-data"
+        link.symlink_to(real, target_is_directory=True)
+        v = cwo.check(ready_payload(), link)
+        self.assertNotReady(v, "symlink under")
+
+    def test_many_symlinks_are_counted_and_capped(self):
+        n = cwo.SYMLINK_REASON_LIMIT + 3
+        for i in range(n):
+            (self.data / "football" / f"link{i}.yaml").symlink_to(self.data / "missing.yaml")
+        v = self.run_check(ready_payload())
+        reason = next(r for r in v["reasons"] if "symlink under" in r)
+        self.assertIn(f"{n} found", reason)
+        self.assertIn("and 3 more", reason)
+        self.assertEqual(sum("symlink under" in r for r in v["reasons"]), 1)
+
+    def test_no_symlinks_is_still_ready(self):
+        self.own_set_dir()
+        self.assertTrue(self.run_check(ready_payload())["ready"])
 
     def test_own_set_yaml_uuid_with_whitespace_is_not_owned(self):
         d = self.own_set_dir()

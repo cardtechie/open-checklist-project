@@ -1,8 +1,10 @@
 """Tests for the `base: false` (parallel-only row) coverage check in tools/validate.py
 (stdlib unittest; fixtures built in temp dirs)."""
+import io
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 
 import yaml
@@ -116,6 +118,69 @@ class BaseFalseValidationTest(unittest.TestCase):
         be = base_false_errors(errors)
         self.assertEqual(len(be), 1, errors)
         self.assertIn("card 2", be[0])
+
+
+class SymlinkRejectionTest(unittest.TestCase):
+    """Any symlink under data/ is an error (#129): validate.main must exit non-zero."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.data = self.root / "data"
+        self.data.mkdir()
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def run_main(self, data_dir=None):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = v.main(["validate.py", str(data_dir or self.data), str(REPO / "schemas")])
+        return rc, out.getvalue()
+
+    def test_clean_tree_passes(self):
+        rc, out = self.run_main()
+        self.assertEqual(rc, 0, out)
+
+    def test_file_symlink_is_rejected(self):
+        (self.root / "real.yaml").write_text("x: 1\n")
+        (self.data / "link.yaml").symlink_to(self.root / "real.yaml")
+        rc, out = self.run_main()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("link.yaml", out)
+        self.assertIn("symlinks are not allowed under data/", out)
+
+    def test_directory_symlink_is_rejected(self):
+        (self.root / "elsewhere").mkdir()
+        (self.data / "genre").symlink_to(self.root / "elsewhere", target_is_directory=True)
+        rc, out = self.run_main()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("symlinks are not allowed under data/", out)
+
+    def test_dangling_symlink_is_rejected(self):
+        (self.data / "gone.yaml").symlink_to(self.root / "missing.yaml")
+        rc, out = self.run_main()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("gone.yaml", out)
+
+    def test_directory_symlink_cycle_does_not_hang(self):
+        (self.data / "loop").symlink_to(self.data, target_is_directory=True)
+        rc, out = self.run_main()
+        self.assertEqual(rc, 1, out)
+
+    def test_symlink_beside_a_real_set_fails_the_run(self):
+        d = self.data / "football" / "s1"
+        d.mkdir(parents=True)
+        (self.data / "football" / "alias").symlink_to(d, target_is_directory=True)
+        rc, out = self.run_main()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("football/alias", out)
+
+    def test_symlinked_data_dir_is_rejected(self):
+        link = self.root / "linked-data"
+        link.symlink_to(self.data, target_is_directory=True)
+        rc, out = self.run_main(link)
+        self.assertEqual(rc, 1, out)
 
 
 if __name__ == "__main__":

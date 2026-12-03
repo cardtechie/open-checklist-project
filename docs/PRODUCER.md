@@ -134,6 +134,9 @@ whose `set.yaml` carries the reserved UUID is the work order's own output, so ne
 nor the reserved UUID inside it counts as a collision. Any other directory with that
 `set_id`, or the reserved UUID anywhere else under `data/`, still does.
 
+Any symlink under `data/` makes the work order not Ready, and `tools/validate.py` rejects it too:
+the catalog has no use for one, and the checker reads nothing through a link.
+
 ## Source comparison
 
 Whether a work order's checklist sources agree is decided by code, not by the agent.
