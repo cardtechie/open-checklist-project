@@ -1,0 +1,1 @@
+- **[Issue #143]** Read the CardTechie bot App id from the CARDTECHIE_BOT_APP_ID org variable in the release workflow.

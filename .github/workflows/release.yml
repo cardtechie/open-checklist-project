@@ -43,14 +43,15 @@ jobs:
     # from main.
     if: github.ref == 'refs/heads/main'
     steps:
-      # Org secrets: they do not show in a repo-level secret listing. Never
+      # The App id is an org variable (not sensitive); only the private key is
+      # an org secret. Neither shows in a repo-level listing. Never
       # GITHUB_TOKEN (it cannot bypass the main ruleset), PROJECT_TOKEN or a
       # personal PAT.
       - name: Mint the cardtechie-ops-bot token
         id: app-token
         uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
         with:
-          app-id: ${{ secrets.CARDTECHIE_BOT }}
+          app-id: ${{ vars.CARDTECHIE_BOT_APP_ID }}
           private-key: ${{ secrets.CARDTECHIE_BOT_PRIVATE_KEY }}
           # Least privilege, scoped to this repository only.
           repositories: ${{ github.event.repository.name }}
