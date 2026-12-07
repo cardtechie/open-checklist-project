@@ -1,0 +1,1 @@
+- **[Issue #148]** Set the operator-ruled player and team refs on 2025 Panini Prizm Draft Picks so after-merge Resolve can match them.
