@@ -37,7 +37,7 @@
       ref: null
     - role: team
       name: Boise State Broncos
-      ref: null
+      ref: 66d4c9b5-e457-4701-af21-580d1f8edee9
 - number: '5'
   uuid: ff3a5102-a41b-4e7d-a40a-acfb62da8d99
   subjects:
@@ -124,7 +124,7 @@
   - entities:
     - role: player
       name: Patrick Mahomes II
-      ref: null
+      ref: bdf23451-dd73-479e-8452-8ddbce273caa
     - role: team
       name: Texas Tech Red Raiders
       ref: null

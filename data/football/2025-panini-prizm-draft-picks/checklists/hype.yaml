@@ -37,7 +37,7 @@
       ref: null
     - role: team
       name: Boise State Broncos
-      ref: null
+      ref: 66d4c9b5-e457-4701-af21-580d1f8edee9
 - number: '5'
   uuid: 99255310-8222-43e3-95cb-677d56cbd217
   subjects:
@@ -214,7 +214,7 @@
   - entities:
     - role: player
       name: Dante Moore
-      ref: null
+      ref: 8bed5fcf-3f7d-4874-9381-c72b1ebd1b62
     - role: team
       name: Oregon Ducks
       ref: null

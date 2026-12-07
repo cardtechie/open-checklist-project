@@ -127,7 +127,7 @@
       ref: null
     - role: team
       name: Boise State Broncos
-      ref: null
+      ref: 66d4c9b5-e457-4701-af21-580d1f8edee9
 - number: '14'
   uuid: ec891674-7373-4c5f-af2d-74e80599b43d
   subjects:
@@ -1634,7 +1634,7 @@
   - entities:
     - role: player
       name: Dante Moore
-      ref: null
+      ref: 8bed5fcf-3f7d-4874-9381-c72b1ebd1b62
     - role: team
       name: Oregon Ducks
       ref: null
@@ -1744,7 +1744,7 @@
   - entities:
     - role: player
       name: James Cook
-      ref: null
+      ref: 0012feba-efc6-4b96-ad92-d8b53e5f1a8d
     - role: team
       name: Georgia Bulldogs
       ref: null
@@ -1974,7 +1974,7 @@
   - entities:
     - role: player
       name: Patrick Mahomes II
-      ref: null
+      ref: bdf23451-dd73-479e-8452-8ddbce273caa
     - role: team
       name: Texas Tech Red Raiders
       ref: null
