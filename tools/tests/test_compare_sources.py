@@ -26,11 +26,16 @@ LADDER = [{"name": "Silver", "print_run": None},
           {"name": "Green Shimmer", "print_run": 8}]
 
 
-def source(url, cards=None, parallels=None, listed=True, count=None):
+def sub(name, type_="autograph", count=40, listed=True):
+    return {"name": name, "type": type_, "card_count": count, "parallels_listed": listed}
+
+
+def source(url, cards=None, parallels=None, listed=True, count=None, subsets=None):
     cards = copy.deepcopy(CARDS if cards is None else cards)
     parallels = copy.deepcopy(LADDER if parallels is None else parallels) if listed else []
     return {"url": url, "card_count": len(cards) if count is None else count,
-            "parallels_listed": listed, "cards": cards, "parallels": parallels}
+            "parallels_listed": listed, "cards": cards, "parallels": parallels,
+            "subsets": copy.deepcopy(subsets or [])}
 
 
 class Runner(unittest.TestCase):
@@ -116,6 +121,34 @@ class Agree(Runner):
         code, _, err = self.run_cli(self.write(source(URL_A)), self.write(b))
         self.assertEqual(code, cs.EXIT_AGREE, err)
 
+    def test_curly_apostrophe_in_a_card_name_agrees_with_a_straight_one(self):
+        a = source(URL_A, cards=[{"number": "1", "name": "Ja\u2019Marr Chase"}])
+        b = source(URL_B, cards=[{"number": "1", "name": "Ja'Marr Chase"}])
+        code, _, err = self.run_cli(self.write(a), self.write(b))
+        self.assertEqual(code, cs.EXIT_AGREE, err)
+
+    def test_en_dash_in_a_parallel_name_agrees_with_a_hyphen(self):
+        rung = [{"name": "Red-White-Blue", "print_run": 99}]
+        a = source(URL_A, parallels=rung)
+        b = source(URL_B, parallels=[{"name": "Red\u2013White\u2014Blue", "print_run": 99}])
+        code, _, err = self.run_cli(self.write(a), self.write(b))
+        self.assertEqual(code, cs.EXIT_AGREE, err)
+
+    def test_a_real_letter_difference_still_disagrees(self):
+        b = source(URL_B, cards=[{"number": "1", "name": "Ja'Mar Chase"}] + copy.deepcopy(CARDS[1:]))
+        a = source(URL_A, cards=[{"number": "1", "name": "Ja\u2019Marr Chase"}] + copy.deepcopy(CARDS[1:]))
+        code, _, err = self.run_cli(self.write(a), self.write(b))
+        self.assertEqual(code, cs.EXIT_DISAGREE, err)
+
+    def test_a_dash_does_not_match_a_space(self):
+        a = source(URL_A, parallels=[{"name": "Red\u2013White", "print_run": 99}])
+        b = source(URL_B, parallels=[{"name": "Red White", "print_run": 99}])
+        code, _, err = self.run_cli(self.write(a), self.write(b))
+        self.assertEqual(code, cs.EXIT_DISAGREE, err)
+
+    def test_minus_sign_is_not_folded(self):
+        self.assertNotEqual(cs.norm("A\u2212B"), cs.norm("A-B"))
+
     def test_card_and_rung_order_do_not_matter(self):
         b = source(URL_B, cards=list(reversed(CARDS)), parallels=list(reversed(LADDER)))
         code, _, err = self.run_cli(self.write(source(URL_A)), self.write(b))
@@ -139,6 +172,150 @@ class Agree(Runner):
         self.assertEqual(parsed["year"], 2025)
         self.assertNotIn("set_id", out)
         self.assertNotIn("uuid", out)
+
+
+class Subsets(Runner):
+    AUTO = sub("Rookie Autographs", "autograph", 40)
+    INSERT = sub("Draft Class", "insert", 20, listed=False)
+
+    def diffs(self, *srcs):
+        code, out, err = self.run_cli(*[self.write(s) for s in srcs])
+        self.assertEqual(code, cs.EXIT_DISAGREE, err)
+        return json.loads(out)["differences"]
+
+    def test_agreeing_subsets_are_emitted_and_round_trip_through_the_checker(self):
+        a = source(URL_A, subsets=[self.AUTO, self.INSERT])
+        b = source(URL_B, subsets=[sub("  rookie   AUTOGRAPHS", "autograph", 40), self.INSERT])
+        code, out, err = self.run_cli(self.write(a), self.write(b))
+        self.assertEqual(code, cs.EXIT_AGREE, err)
+        reasons = []
+        parsed = cwo.parse_discover(out, reasons)
+        self.assertEqual(reasons, [])
+        self.assertEqual(parsed["subsets"], [self.AUTO, self.INSERT])  # first spelling names it
+
+    def test_curly_quotes_in_a_subset_name_agree_and_keep_the_first_spelling(self):
+        curly = sub("\u201cGolden\u201d Rookies", "insert", 20)
+        a = source(URL_A, subsets=[curly])
+        b = source(URL_B, subsets=[sub('"Golden" Rookies', "insert", 20)])
+        code, out, err = self.run_cli(self.write(a), self.write(b))
+        self.assertEqual(code, cs.EXIT_AGREE, err)
+        self.assertEqual(cwo.parse_discover(out, [])["subsets"], [curly])
+
+    def test_base_only_product_emits_an_explicit_empty_list(self):
+        code, out, err = self.run_cli(self.write(source(URL_A)), self.write(source(URL_B)))
+        self.assertEqual(code, cs.EXIT_AGREE, err)
+        self.assertIn("subsets: []", out)
+        self.assertEqual(cwo.parse_discover(out, [])["subsets"], [])
+
+    def test_parallels_listed_is_true_when_any_source_lists_the_ladder(self):
+        a = source(URL_A, subsets=[sub("Rookie Autographs", "autograph", 40, listed=False)])
+        b = source(URL_B, subsets=[sub("Rookie Autographs", "autograph", 40, listed=True)])
+        code, out, err = self.run_cli(self.write(a), self.write(b))
+        self.assertEqual(code, cs.EXIT_AGREE, err)
+        self.assertTrue(cwo.parse_discover(out, [])["subsets"][0]["parallels_listed"])
+
+    def test_a_source_listing_no_subsets_disagrees_with_one_that_does(self):
+        diffs = self.diffs(source(URL_A, subsets=[self.AUTO]), source(URL_B))
+        self.assertEqual(diffs, [{"field": "subsets", "name": "Rookie Autographs", "attribute": "listed",
+                                  "values": {URL_A: True, URL_B: False}}])
+
+    def test_subset_count_disagreement(self):
+        diffs = self.diffs(source(URL_A, subsets=[self.AUTO]),
+                           source(URL_B, subsets=[sub("Rookie Autographs", "autograph", 45)]))
+        self.assertEqual(diffs, [{"field": "subsets", "name": "Rookie Autographs", "attribute": "card_count",
+                                  "values": {URL_A: 40, URL_B: 45}}])
+
+    def test_subset_type_disagreement(self):
+        diffs = self.diffs(source(URL_A, subsets=[self.AUTO]),
+                           source(URL_B, subsets=[sub("Rookie Autographs", "relic", 40)]))
+        self.assertEqual([(d["attribute"], d["values"]) for d in diffs],
+                         [("type", {URL_A: "autograph", URL_B: "relic"})])
+
+    def test_malformed_subsets_are_exit_2(self):
+        for bad in (sub("A", "parallel"), sub("A", count=0), sub("  "), {"name": "A", "type": "insert"}):
+            with self.subTest(bad=bad):
+                self.assert_usage(self.write(source(URL_A)), self.write(source(URL_B, subsets=[bad])))
+        dup = [sub("Rookie Autographs"), sub("rookie  autographs", "insert", 5)]
+        self.assert_usage(self.write(source(URL_A)), self.write(source(URL_B, subsets=dup)))
+
+    def test_subsets_key_is_required(self):
+        bad = source(URL_B)
+        del bad["subsets"]
+        self.assert_usage(self.write(source(URL_A)), self.write(bad))
+
+
+class SubsetsListed(Runner):
+    """`subsets_listed: false` keeps a source for the base only (#118 standing rules)."""
+    URL_CI = "https://www.checklistinsider.com/2025-panini-prizm-draft-picks"
+    LADDER_CI = [sub("Rookie Autographs", "autograph", 40), sub("Fearless", "insert", 20, listed=False)]
+
+    def base_only_for_subsets(self, url, **kw):
+        s = source(url, **kw)
+        s["subsets_listed"] = False
+        s["subsets"] = []
+        return s
+
+    def test_subset_only_disagreers_are_kept_for_the_base(self):
+        # Two sources disagree with the winner only on subsets. Before recovery the
+        # comparator reports subsets differences alone.
+        winner = source(self.URL_CI, subsets=self.LADDER_CI)
+        b = source(URL_B, subsets=[sub("Rookie Autographs", "autograph", 45)])
+        c = source(URL_C, subsets=[sub("Manga", "insert", 20)])
+        diffs = self.differences(winner, b, c)
+        self.assertTrue(diffs)
+        self.assertEqual({d["field"] for d in diffs}, {"subsets"})
+        # Recovery: the winner supplies subsets, the others carry subsets_listed: false.
+        code, out, err = self.run_cli(self.write(winner), self.write(self.base_only_for_subsets(URL_B)),
+                                      self.write(self.base_only_for_subsets(URL_C)))
+        self.assertEqual(code, cs.EXIT_AGREE, err)
+        reasons = []
+        parsed = cwo.parse_discover(out, reasons)
+        self.assertEqual(reasons, [])
+        self.assertEqual([s["url"] for s in parsed["sources"]], [self.URL_CI, URL_B, URL_C])
+        self.assertEqual(parsed["subsets"], self.LADDER_CI)
+
+    def test_two_hundred_card_base_with_two_subset_disagreers(self):
+        cards = [{"number": str(n), "name": f"Player {n}"} for n in range(1, 201)]
+        winner = source(self.URL_CI, cards=cards, subsets=self.LADDER_CI)
+        code, out, err = self.run_cli(self.write(winner),
+                                      self.write(self.base_only_for_subsets(URL_B, cards=cards)),
+                                      self.write(self.base_only_for_subsets(URL_C, cards=cards)))
+        self.assertEqual(code, cs.EXIT_AGREE, err)
+        self.assertEqual([s["card_count"] for s in cwo.parse_discover(out, [])["sources"]], [200] * 3)
+
+    def test_base_disagreement_still_exits_10(self):
+        b = self.base_only_for_subsets(URL_B, cards=CARDS[:2])
+        diffs = self.differences(source(self.URL_CI, subsets=self.LADDER_CI), b)
+        self.assertIn("card_count", {d["field"] for d in diffs})
+        self.assertNotIn("subsets", {d["field"] for d in diffs})
+
+    def test_absent_subsets_listed_behaves_as_before(self):
+        diffs = self.differences(source(URL_A, subsets=[sub("Rookie Autographs")]), source(URL_B))
+        self.assertEqual(diffs, [{"field": "subsets", "name": "Rookie Autographs", "attribute": "listed",
+                                  "values": {URL_A: True, URL_B: False}}])
+
+    def test_explicit_true_behaves_as_absent(self):
+        b = source(URL_B)
+        b["subsets_listed"] = True
+        diffs = self.differences(source(URL_A, subsets=[sub("Rookie Autographs")]), b)
+        self.assertEqual([d["values"] for d in diffs], [{URL_A: True, URL_B: False}])
+
+    def test_subsets_must_be_empty_when_not_listed(self):
+        bad = source(URL_B, subsets=[sub("Rookie Autographs")])
+        bad["subsets_listed"] = False
+        self.assert_usage(self.write(source(URL_A)), self.write(bad))
+
+    def test_subsets_listed_must_be_boolean(self):
+        bad = source(URL_B)
+        bad["subsets_listed"] = "no"
+        self.assert_usage(self.write(source(URL_A)), self.write(bad))
+
+    def test_all_sources_not_listing_subsets_is_exit_2(self):
+        # Every source base-only for subsets would print `subsets: []`, a false claim
+        # that the product has none.
+        self.assert_usage(self.write(self.base_only_for_subsets(URL_A)),
+                          self.write(self.base_only_for_subsets(URL_B)))
+
 
 
 class Disagree(Runner):

@@ -1,0 +1,2 @@
+- **[Issue #117]** Add a no-input backfill dispatch to reserve-work-order that reserves every open unreserved Work Order.
+  - The backfill reserves `set_id` and a body-recorded UUID only; Discover still mints or looks up the UUID.

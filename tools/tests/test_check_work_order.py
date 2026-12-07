@@ -26,6 +26,15 @@ sources:
   - url: https://example.org/2025-prizm-draft-picks
     card_count: 100
     parallels_listed: true
+subsets:
+  - name: Rookie Autographs
+    type: autograph
+    card_count: 40
+    parallels_listed: true
+  - name: Draft Class Inserts
+    type: insert
+    card_count: 20
+    parallels_listed: false
 ```
 """
 
@@ -58,10 +67,24 @@ class CheckWorkOrderTests(unittest.TestCase):
     def run_check(self, payload):
         return cwo.check(payload, self.data)
 
+    def assertSymlinkRejected(self, verdict, path_fragment):
+        self.assertFalse(verdict["ready"])
+        self.assertTrue(any("symlink under" in r and path_fragment in r for r in verdict["reasons"]),
+                        f"symlink reason for {path_fragment!r} not in {verdict['reasons']}")
+
     def assertNotReady(self, verdict, fragment):
         self.assertFalse(verdict["ready"])
         self.assertTrue(any(fragment in r for r in verdict["reasons"]),
                         f"{fragment!r} not in {verdict['reasons']}")
+
+    def test_block_with_standing_rule_note_line_is_ready(self):
+        # #118: a block written under a standing rule carries a note line below the
+        # yaml block citing the rule; the checker reads only the yaml block.
+        payload = ready_payload()
+        payload["comments"][-1] = comment(BLOCK + "\nstanding rule subset-ladder-checklist-insider\n")
+        v = self.run_check(payload)
+        self.assertTrue(v["ready"], v["reasons"])
+        self.assertEqual(v["name"], "2025 Panini Prizm Draft Picks")
 
     def test_ready(self):
         v = self.run_check(ready_payload())
@@ -115,6 +138,145 @@ class CheckWorkOrderTests(unittest.TestCase):
 
     def test_set_id_dir_collision(self):
         (self.data / "football" / "2025-panini-prizm-draft-picks").mkdir()
+        self.assertNotReady(self.run_check(ready_payload()), "already has a data directory")
+
+    def own_set_dir(self, set_uuid=UUID, genre="football", set_id="2025-panini-prizm-draft-picks"):
+        d = self.data / genre / set_id
+        (d / "checklists").mkdir(parents=True)
+        (d / "set.yaml").write_text(f"uuid: {set_uuid}\nset_id: {set_id}\nname: x\n")
+        (d / "checklists" / "base.yaml").write_text(f"- number: '1'\n  uuid: {set_uuid}\n")
+        return d
+
+    def test_own_set_branch_is_ready(self):
+        # #121: run from the set's own PR branch, its directory and reserved UUID
+        # are the work order's own output, not collisions.
+        self.own_set_dir()
+        v = self.run_check(ready_payload())
+        self.assertTrue(v["ready"], v["reasons"])
+
+    def test_own_set_branch_with_uppercase_reserved_uuid_is_ready(self):
+        self.own_set_dir()
+        p = ready_payload()
+        p["field_values"][1]["value"] = UUID.upper()
+        v = self.run_check(p)
+        self.assertTrue(v["ready"], v["reasons"])
+
+    def test_set_id_dir_with_other_uuid_is_collision(self):
+        self.own_set_dir(set_uuid="0b8a5d39-1c3e-4f7a-9d2b-5e6f7a8b9c0d")
+        self.assertNotReady(self.run_check(ready_payload()), "already has a data directory")
+
+    def test_set_id_dir_without_set_yaml_is_collision(self):
+        d = self.data / "football" / "2025-panini-prizm-draft-picks"
+        d.mkdir()
+        (d / "base.yaml").write_text(f"uuid: {UUID}\n")
+        v = self.run_check(ready_payload())
+        self.assertNotReady(v, "already has a data directory")
+        self.assertNotReady(v, "already used")
+
+    def test_set_id_dir_in_second_genre_is_collision(self):
+        self.own_set_dir()
+        (self.data / "baseball" / "2025-panini-prizm-draft-picks").mkdir(parents=True)
+        self.assertNotReady(self.run_check(ready_payload()), "already has a data directory")
+
+    def test_own_set_dir_in_two_genres_is_collision(self):
+        # Two fully populated directories with the same set_id both carrying the
+        # reserved UUID: only one can be the work order's own output.
+        self.own_set_dir()
+        self.own_set_dir(genre="baseball")
+        v = self.run_check(ready_payload())
+        self.assertNotReady(v, "already has a data directory")
+        self.assertNotReady(v, "already used")
+
+    def test_symlinked_set_dir_is_rejected(self):
+        # Aliasing data/<genre>/<set_id> to another in-tree set directory is a symlink
+        # under data/, and any symlink there is an error.
+        other = self.own_set_dir(set_id="other-set")
+        (self.data / "football" / "2025-panini-prizm-draft-picks").symlink_to(
+            other, target_is_directory=True)
+        self.assertSymlinkRejected(self.run_check(ready_payload()),
+                                   "football/2025-panini-prizm-draft-picks")
+
+    def test_symlinked_set_yaml_is_rejected(self):
+        other = self.own_set_dir(set_id="other-set")
+        d = self.data / "football" / "2025-panini-prizm-draft-picks"
+        d.mkdir(parents=True)
+        (d / "set.yaml").symlink_to(other / "set.yaml")
+        self.assertSymlinkRejected(self.run_check(ready_payload()),
+                                   "2025-panini-prizm-draft-picks/set.yaml")
+
+    def test_own_set_dir_with_invalid_reserved_uuid_is_collision(self):
+        self.own_set_dir()
+        p = ready_payload()
+        p["field_values"][1]["value"] = "not-a-uuid"
+        self.assertNotReady(self.run_check(p), "already has a data directory")
+
+    def test_reserved_uuid_elsewhere_still_collides_on_own_branch(self):
+        self.own_set_dir()
+        d = self.data / "football" / "other-set"
+        d.mkdir(parents=True)
+        (d / "set.yaml").write_text(f"uuid: {UUID}\n")
+        v = self.run_check(ready_payload())
+        self.assertNotReady(v, "already used")
+        self.assertFalse(any("already has a data directory" in r for r in v["reasons"]))
+
+    def test_file_symlink_into_own_set_dir_is_rejected(self):
+        own = self.own_set_dir()
+        d = self.data / "football" / "other-set"
+        d.mkdir(parents=True)
+        (d / "alias.yaml").symlink_to(own / "set.yaml")
+        self.assertSymlinkRejected(self.run_check(ready_payload()), "other-set/alias.yaml")
+
+    def test_directory_symlink_into_own_set_dir_is_rejected(self):
+        own = self.own_set_dir()
+        (self.data / "football" / "other-set").symlink_to(own, target_is_directory=True)
+        self.assertSymlinkRejected(self.run_check(ready_payload()), "football/other-set")
+
+    def test_directory_symlink_cycle_does_not_hang(self):
+        self.own_set_dir()
+        (self.data / "football" / "loop").symlink_to(self.data, target_is_directory=True)
+        self.assertSymlinkRejected(self.run_check(ready_payload()), "football/loop")
+
+    def test_directory_symlink_outside_data_root_is_rejected_not_read(self):
+        # The target lies outside data/: it is rejected like any other symlink, and
+        # nothing out there is read, so the reserved UUID sitting in it is not reported.
+        self.own_set_dir()
+        outside = Path(self._tmp.name) / "outside"
+        outside.mkdir()
+        (outside / "set.yaml").write_text(f"uuid: {UUID}\n")
+        (self.data / "football" / "escape").symlink_to(outside, target_is_directory=True)
+        v = self.run_check(ready_payload())
+        self.assertSymlinkRejected(v, "football/escape")
+        self.assertFalse(any("already used" in r for r in v["reasons"]), v["reasons"])
+
+    def test_dangling_symlink_is_rejected(self):
+        (self.data / "football" / "gone.yaml").symlink_to(self.data / "missing.yaml")
+        self.assertSymlinkRejected(self.run_check(ready_payload()), "football/gone.yaml")
+
+    def test_symlinked_data_dir_is_rejected(self):
+        real = Path(self._tmp.name) / "real-data"
+        real.mkdir()
+        link = Path(self._tmp.name) / "linked-data"
+        link.symlink_to(real, target_is_directory=True)
+        v = cwo.check(ready_payload(), link)
+        self.assertNotReady(v, "symlink under")
+
+    def test_many_symlinks_are_counted_and_capped(self):
+        n = cwo.SYMLINK_REASON_LIMIT + 3
+        for i in range(n):
+            (self.data / "football" / f"link{i}.yaml").symlink_to(self.data / "missing.yaml")
+        v = self.run_check(ready_payload())
+        reason = next(r for r in v["reasons"] if "symlink under" in r)
+        self.assertIn(f"{n} found", reason)
+        self.assertIn("and 3 more", reason)
+        self.assertEqual(sum("symlink under" in r for r in v["reasons"]), 1)
+
+    def test_no_symlinks_is_still_ready(self):
+        self.own_set_dir()
+        self.assertTrue(self.run_check(ready_payload())["ready"])
+
+    def test_own_set_yaml_uuid_with_whitespace_is_not_owned(self):
+        d = self.own_set_dir()
+        (d / "set.yaml").write_text(f'uuid: " {UUID} "\nset_id: x\nname: x\n')
         self.assertNotReady(self.run_check(ready_payload()), "already has a data directory")
 
     def test_field_resolved_by_id_when_name_absent(self):
@@ -461,6 +623,49 @@ class CheckWorkOrderTests(unittest.TestCase):
         self.assertTrue(v["ready"])
         self.assertEqual(v["name"], "2025 Panini Prizm Draft Picks (Football)")
         self.assertEqual(v["name_source"], "title")
+
+    def test_subsets_are_echoed_in_the_verdict(self):
+        v = self.run_check(ready_payload())
+        self.assertTrue(v["ready"], v["reasons"])
+        self.assertEqual(v["subsets"], [
+            {"name": "Rookie Autographs", "type": "autograph", "card_count": 40, "parallels_listed": True},
+            {"name": "Draft Class Inserts", "type": "insert", "card_count": 20, "parallels_listed": False}])
+
+    def test_base_only_product_says_so_with_an_empty_list(self):
+        head = BLOCK.split("subsets:")[0]
+        p = ready_payload()
+        p["comments"] = [comment(head + "subsets: []\n```\n")]
+        v = self.run_check(p)
+        self.assertTrue(v["ready"], v["reasons"])
+        self.assertEqual(v["subsets"], [])
+
+    def test_absent_subsets_is_not_ready(self):
+        p = ready_payload()
+        p["comments"] = [comment(BLOCK.split("subsets:")[0] + "```\n")]
+        self.assertNotReady(self.run_check(p), "has no subsets")
+
+    def test_malformed_subsets_are_not_ready(self):
+        cases = {
+            "subsets must be a list": "subsets: Rookie Autographs\n",
+            "subset 1 is not a mapping": "subsets: [just-a-name]\n",
+            "subset 1 name must be a non-empty string": "subsets:\n  - {name: ' ', type: insert, card_count: 5}\n",
+            "subset 1 type must be one of": "subsets:\n  - {name: A, type: parallel, card_count: 5}\n",
+            "subset 1 card_count must be a positive integer": "subsets:\n  - {name: A, type: insert, card_count: 0}\n",
+            "subset 1 parallels_listed must be true or false":
+                "subsets:\n  - {name: A, type: insert, card_count: 5, parallels_listed: 'yes'}\n",
+            "repeats an earlier subset":
+                "subsets:\n  - {name: A, type: insert, card_count: 5, parallels_listed: false}\n  - {name: ' a ', type: relic, card_count: 5}\n",
+        }
+        for reason, tail in cases.items():
+            p = ready_payload()
+            p["comments"] = [comment(BLOCK.split("subsets:")[0] + tail + "```\n")]
+            self.assertNotReady(self.run_check(p), reason)
+
+    def test_absent_parallels_listed_is_not_ready(self):
+        p = ready_payload()
+        p["comments"] = [comment(BLOCK.split("subsets:")[0]
+                                 + "subsets:\n  - {name: A, type: insert, card_count: 5}\n```\n")]
+        self.assertNotReady(self.run_check(p), "subset 1 parallels_listed must be true or false")
 
     def test_bad_genre(self):
         p = ready_payload()

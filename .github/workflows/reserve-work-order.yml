@@ -14,6 +14,14 @@ name: Reserve work-order identity
 # they reserve set_id (and a body-recorded UUID) only; minting there could pin a fresh
 # UUID for a set the API already holds.
 #
+# A dispatch with issue_number left empty is a backfill (#117): it pages every open
+# issue, leaves out pull requests, keeps only work orders, and reserves each one whose
+# identity fields are still empty. It has no API lookup behind it, so it behaves like an
+# issue-event run: it reserves set_id (and a body-recorded UUID) and never mints. It is
+# idempotent: an already-reserved work order is skipped with no field write and no
+# comment, so running it again changes nothing. It re-reads each issue just before
+# reserving it, so an issue closed or relabelled mid-sweep is left alone.
+#
 # The logic lives in .github/scripts/work-order.js.
 
 on:
@@ -22,14 +30,15 @@ on:
   workflow_dispatch:
     inputs:
       issue_number:
-        description: Work-order issue number to reserve
-        required: true
+        description: Work-order issue number to reserve (leave empty to backfill every open unreserved work order)
+        required: false
         type: string
       api_lookup:
-        description: What Discover's Trading Card API lookup found (found = the set exists, absent = it is new)
-        required: true
+        description: What Discover's Trading Card API lookup found (found = the set exists, absent = it is new). Leave as none for a backfill.
+        required: false
         type: choice
-        options: [found, absent]
+        options: [none, found, absent]
+        default: none
       api_set_uuid:
         description: The existing set's UUID, required when api_lookup is found
         required: false
@@ -58,8 +67,14 @@ jobs:
         ((github.event.action == 'opened' || github.event.action == 'typed') &&
          !github.event.issue.type)))
     runs-on: ubuntu-latest
+    # One run per issue at a time. A backfill has its own 'backfill' group, so it is NOT
+    # serialized with a per-issue run on the same issue; the two can overlap. That is
+    # tolerated, not prevented: both reserve only set_id and a body-recorded UUID, which
+    # are deterministic, so the field writes agree, and the worst case is a duplicate
+    # reserve comment. Folding the backfill into one shared group would make GitHub drop
+    # all but one pending per-issue run, which is worse.
     concurrency:
-      group: reserve-work-order-${{ github.event.issue.number || inputs.issue_number }}
+      group: reserve-work-order-${{ github.event.issue.number || inputs.issue_number || 'backfill' }}
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
@@ -81,7 +96,25 @@ jobs:
             let apiUuid = null;
             if (context.eventName === 'workflow_dispatch') {
               apiLookup = String(process.env.DISPATCH_API_LOOKUP || '').trim();
+              if (apiLookup === 'none') apiLookup = '';
               apiUuid = String(process.env.DISPATCH_API_UUID || '').trim() || null;
+              const raw = String(process.env.DISPATCH_ISSUE || '').trim();
+
+              if (raw === '') {
+                // Backfill: a lookup result relays one set's API response, so it cannot
+                // apply to a sweep over every work order.
+                if (apiLookup !== '' || apiUuid !== null) {
+                  core.setFailed('api_lookup and api_set_uuid cannot be supplied without an issue_number: a backfill has no Trading Card API lookup behind it.');
+                  return;
+                }
+                const summary = await wo.backfillWorkOrders({ github, context, core });
+                core.info(`Backfill done: ${summary.reserved} reserved, ${summary.skipped} skipped, ${summary.held} held by a reservation stop, ${summary.failed} failed.`);
+                if (summary.failed > 0) {
+                  core.setFailed(`Backfill failed for ${summary.failed} work order(s): ${summary.failedIssues.map((n) => '#' + n).join(', ')}`);
+                }
+                return;
+              }
+
               if (apiLookup !== 'found' && apiLookup !== 'absent') {
                 core.setFailed(`api_lookup must be found or absent, got ${JSON.stringify(apiLookup)}`);
                 return;
@@ -93,7 +126,6 @@ jobs:
                 core.setFailed(`api_set_uuid must be a lowercase hyphenated UUID, got ${JSON.stringify(apiUuid)}`);
                 return;
               }
-              const raw = String(process.env.DISPATCH_ISSUE || '').trim();
               if (!/^[1-9][0-9]*$/.test(raw)) {
                 core.setFailed(`issue_number must be a positive integer, got ${JSON.stringify(raw)}`);
                 return;

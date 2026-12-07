@@ -16,6 +16,8 @@ from pathlib import Path
 import yaml
 import jsonschema
 
+from data_symlinks import find_symlinks
+
 SCHEMA_DIR = Path("schemas")
 DATA_DIR = Path("data")
 
@@ -130,6 +132,33 @@ def section_of(number, sections):
         elif "range" in s and in_range(number, s.get("range")):
             hits.append(sid)
     return hits
+
+
+def parallel_covers(applies_to, number, sections):
+    """True if a parallel's `applies_to` selects the row with this `number`.
+
+    `applies_to` is `"all"`/absent (every row) or a mapping of `numbers` (only these
+    rows), `except` (all rows but these) and `sections` (rows in the named sections).
+    When several keys are present every one must admit the row. Mirrors the README
+    consume-time `applies`; malformed values are reported by schema validation, so this
+    stays tolerant and never raises."""
+    if not isinstance(applies_to, dict):
+        return True
+
+    def as_list(value):
+        return value if isinstance(value, list) else []
+
+    n = str(number)
+    if applies_to.get("numbers") is not None and n not in [str(x) for x in as_list(applies_to["numbers"])]:
+        return False
+    if applies_to.get("except") is not None and n in [str(x) for x in as_list(applies_to["except"])]:
+        return False
+    if applies_to.get("sections") is not None:
+        wanted = [x for x in as_list(applies_to["sections"]) if isinstance(x, str)]
+        # List membership, not set intersection: a malformed section `id` may be unhashable.
+        if not any(h in wanted for h in section_of(number, as_list(sections))):
+            return False
+    return True
 
 
 def find_dupes(items):
@@ -293,6 +322,14 @@ def validate_v03(set_dir, schemas, rep):
                     if sid not in section_ids:
                         rep.err(where, f"{nid}: parallel {pname} applies_to.sections references undeclared section {sid}")
 
+        # base: false rows must be covered by at least one parallel (IDENTITY.md #10)
+        for r in rows:
+            if r.get("base") is not False or r.get("number") is None:
+                continue
+            n = r.get("number")
+            if not any(parallel_covers(p.get("applies_to", "all"), n, sections) for p in parallels):
+                rep.err(where, f"{nid}: card {n} is base: false but no parallel covers it (it would derive no card)")
+
     # orphan checklist files (present but not referenced by any node)
     if checklist_dir.exists():
         for f in checklist_dir.glob("*.yaml"):
@@ -307,7 +344,7 @@ def main(argv):
     schema_dir = Path(argv[2]) if len(argv) > 2 else SCHEMA_DIR
 
     # Current-version schemas via the `schema.yaml` pointer symlinks
-    # (set -> v0.3, manifest -> v0.2, checklist -> v0.1).
+    # (set -> v0.3, manifest -> v0.2, checklist -> v0.2).
     schemas = {
         "set": load_schema(schema_dir / "set" / "schema.yaml"),
         "manifest": load_schema(schema_dir / "manifest" / "schema.yaml"),
@@ -315,6 +352,17 @@ def main(argv):
     }
 
     rep = Report()
+
+    # The catalog has no legitimate use for a symlink under data/, so any one is an
+    # error and the tree is not read: nothing is validated through a link.
+    for link in find_symlinks(data_dir):
+        rep.err(str(data_dir / link), "symlinks are not allowed under data/")
+    if rep.errors:
+        print(f"\n❌ {len(rep.errors)} validation error(s):")
+        for e in rep.errors:
+            print(f"  - {e}")
+        return 1
+
     set_dirs = sorted({p.parent for p in data_dir.rglob("set.yaml")})
     if not set_dirs:
         print(f"no sets found under {data_dir}")

@@ -15,13 +15,21 @@ Agreement rules (all must hold):
 1. Every source's stated `card_count` is equal.
 2. Each source's `cards` row count equals its own stated `card_count`.
 3. The set of card numbers is equal across sources, and each number's name matches
-   after whitespace-collapse and casefold.
+   after typographic fold, whitespace-collapse and casefold.
 4. Among sources with `parallels_listed: true`, the parallel ladders are equal by
    normalized name and `print_run`. Base-only sources are left out of this
    comparison; they are never counted as disagreeing.
+5. Among sources with `subsets_listed` true (the default when the key is absent),
+   every source lists the same subsets (normalized name), and each subset has the
+   same `type` and stated `card_count` wherever it is listed. A source with
+   `subsets: []` disagrees with one that lists subsets: a missing subset is a
+   difference, never a silent pass. A source with `subsets_listed: false` (kept for
+   the base comparison only, under a standing rule or a ruling) is left out of this
+   comparison and out of the reconciled `subsets:` list. At least one source must
+   keep `subsets_listed` true, or the input is malformed (exit 2).
 
 On agreement it prints the Discover block (`<!-- ocp-discover:v1 -->` plus one fenced
-yaml block) for Discover step 5 to post. `--meta <file>` adds `name`, `genre`,
+yaml block, carrying the reconciled `subsets:` list) for Discover step 5 to post. `--meta <file>` adds `name`, `genre`,
 `sports`, `category` and `year` to it, checked exactly as tools/check_work_order.py
 checks a posted block. It never repeats `set_id` or the UUID.
 
@@ -50,7 +58,7 @@ EXIT_AGREE, EXIT_DISAGREE, EXIT_USAGE = 0, 10, 2
 
 SCHEMA_PATH = Path(__file__).resolve().parent / "schemas" / "extracted-source.yaml"
 META_KEYS = ("name", "genre", "sports", "category", "year")
-FIELD_ORDER = ("card_count", "card_rows", "card_numbers", "card_names", "parallels")
+FIELD_ORDER = ("card_count", "card_rows", "card_numbers", "card_names", "parallels", "subsets")
 # The largest integer a JSON consumer can hold exactly (2^53 - 1). Anything larger is
 # refused on read: YAML loads a hex or binary integer of any size, and str()/repr()
 # of one over 4300 digits raises, which would traceback in validation or output.
@@ -71,9 +79,21 @@ class InputError(Exception):
 
 # --------------------------------------------------------------------------- helpers
 
+# Typographic fold applied before comparing names (#120): curly or modifier apostrophes
+# fold to ', curly quotes to ", and the hyphen and dash family U+2010..U+2015 to -.
+# U+2212 (minus) and everything else are deliberately left alone. Wording-level
+# equivalence of subset and parallel names is a separate decision (#122).
+TYPOGRAPHIC_FOLD = str.maketrans({
+    "\u2018": "'", "\u2019": "'", "\u201b": "'", "\u02bc": "'",
+    "\u201c": '"', "\u201d": '"', "\u201e": '"', "\u201f": '"',
+    "\u2010": "-", "\u2011": "-", "\u2012": "-", "\u2013": "-", "\u2014": "-", "\u2015": "-",
+})
+
+
 def norm(text):
-    """Whitespace-collapse and casefold: the only normalization the comparator applies."""
-    return " ".join(text.split()).casefold()
+    """Typographic fold, whitespace-collapse and casefold: the only normalization the
+    comparator applies. It builds a comparison key; source strings are never rewritten."""
+    return " ".join(text.translate(TYPOGRAPHIC_FOLD).split()).casefold()
 
 
 def _digit_run_key(run):
@@ -171,6 +191,12 @@ def load_source(path, validator):
         if key in rungs:
             reasons.append(f"duplicate parallel {p['name']!r} with print_run {p['print_run']}")
         rungs.add(key)
+    listed = set()
+    for sub in data["subsets"]:
+        key = norm(sub["name"])
+        if key in listed:
+            reasons.append(f"duplicate subset {sub['name']!r}")
+        listed.add(key)
     if reasons:
         raise InputError(f"{path}: malformed extraction", reasons)
     return data
@@ -235,7 +261,56 @@ def compare(sources):
                 found["parallels"].append({"field": "parallels", "name": rungs[key],
                                            "print_run": key[1], "values": listed})
 
+    # 5. Subsets, across every source that lists them (a source that lists none
+    # disagrees with one that does). A `subsets_listed: false` source is base-only for
+    # subsets, the same way a `parallels_listed: false` source is base-only for ladders.
+    subset_sources = [s for s in sources if subsets_listed(s)]
+    subset_urls = [s["url"] for s in subset_sources]
+    by_source = {s["url"]: {norm(x["name"]): x for x in s["subsets"]} for s in subset_sources}
+    spelling = {}
+    for s in subset_sources:  # first spelling seen, in input order, names the subset
+        for key, x in by_source[s["url"]].items():
+            spelling.setdefault(key, x["name"])
+    for key in sorted(spelling):
+        listed = {u: key in by_source[u] for u in subset_urls}
+        if not all(listed.values()):
+            found["subsets"].append({"field": "subsets", "name": spelling[key],
+                                     "attribute": "listed", "values": listed})
+        having = {u: by_source[u][key] for u in subset_urls if key in by_source[u]}
+        if len(having) > 1:
+            for attr in ("type", "card_count"):
+                values = {u: x[attr] for u, x in having.items()}
+                if len(set(values.values())) > 1:
+                    found["subsets"].append({"field": "subsets", "name": spelling[key],
+                                             "attribute": attr, "values": values})
+
     return [d for f in FIELD_ORDER for d in found[f]]
+
+
+def subsets_listed(source):
+    """Whether a source takes part in the subset comparison (absent key = true)."""
+    return source.get("subsets_listed", True)
+
+
+def reconciled_subsets(sources):
+    """The subsets of agreeing sources, as the Discover block carries them.
+
+    The first spelling seen (input order) names a subset; `parallels_listed` is true
+    when any source lists that subset's ladder, the same way a base-only source is left
+    out of the ladder comparison. A `subsets_listed: false` source contributes nothing.
+    """
+    out = {}
+    for s in sources:
+        if not subsets_listed(s):
+            continue
+        for x in s["subsets"]:
+            key = norm(x["name"])
+            if key not in out:
+                out[key] = {"name": x["name"], "type": x["type"], "card_count": x["card_count"],
+                            "parallels_listed": x["parallels_listed"]}
+            elif x["parallels_listed"]:
+                out[key]["parallels_listed"] = True
+    return list(out.values())
 
 
 def discover_block(sources, meta=None):
@@ -246,6 +321,7 @@ def discover_block(sources, meta=None):
             data[key] = meta[key]
     data["sources"] = [{"url": s["url"], "card_count": s["card_count"],
                         "parallels_listed": s["parallels_listed"]} for s in sources]
+    data["subsets"] = reconciled_subsets(sources)
     body = f"{cwo.DISCOVER_MARKER}\n```yaml\n{yaml.safe_dump(data, sort_keys=False, allow_unicode=True)}```\n"
     reasons = []
     parsed = cwo.parse_discover(body, reasons)
@@ -300,6 +376,12 @@ def main(argv=None):
                 raise InputError("duplicate source url",
                                  [f"{path} and {seen[url]} both have url {url}"])
             seen[url] = path
+        if not any(subsets_listed(s) for s in sources):
+            # The block would read `subsets: []`, which claims a base-only product.
+            # subsets_listed: false is a recovery rewrite of a non-winning source; the
+            # authoritative source always keeps its subsets.
+            raise InputError("every source has subsets_listed: false",
+                             ["at least one source (the authoritative one) must list subsets"])
         meta = load_meta(args.meta) if args.meta else None
         # Built before comparing so a bad --meta is exit 2 whatever the sources say.
         block = discover_block(sources, meta)

@@ -108,6 +108,20 @@ gh workflow run reserve-work-order.yml --repo cardtechie/open-checklist-project 
   -f issue_number=<n> -f api_lookup=absent
 ```
 
+To reserve every open Work Order that is not reserved yet, dispatch with no inputs:
+
+```bash
+gh workflow run reserve-work-order.yml --repo cardtechie/open-checklist-project
+```
+
+With `issue_number` empty the workflow pages all open issues, skips pull requests,
+keeps only Work Orders, and reserves each one whose identity fields are still empty. It
+has no API lookup behind it, so, like the issue-event runs, it reserves `set_id` (and a
+body-recorded UUID) and never mints; Discover still reserves the UUID after its lookup.
+It is idempotent: an already-reserved Work Order gets no field write and no comment, so a
+second run changes nothing. Supplying `api_lookup` or `api_set_uuid` without an
+`issue_number` fails the run.
+
 Find that run (`gh run list --workflow reserve-work-order.yml --repo
 cardtechie/open-checklist-project --limit 5`) and wait for it to finish in the
 foreground (`gh run watch <run-id> --repo cardtechie/open-checklist-project`). Then read
@@ -173,22 +187,36 @@ you keep, record:
 - `parallels_listed`: `true` when the source lists the parallel ladder (with print runs
   where they exist), else `false`.
 
-Prefer a source that lists the full base checklist **and** the parallel ladder. A
-base-only source may be recorded, but say so in the Discover comment: a set published
-without its parallels is not a completed work order.
+- `subsets`: every subset the source lists beyond the base set (inserts, autographs,
+  relics, variations), each with `name` as the source prints it, `type` (`insert`,
+  `autograph`, `relic` or `variation`), the source's **own stated** `card_count` for it,
+  and `parallels_listed` for that subset's own ladder. A product with none is recorded
+  as an explicit `subsets: []`, never by leaving the key out. A set is done only when
+  every subset is authored, so an omitted subset here is an omission nobody downstream
+  can recover.
 
-Whether the kept sources agree is **not your call**. Extract each source's rows and
-run `tools/compare_sources.py` exactly as
+Prefer a source that lists the full base checklist, the parallel ladder **and** every
+subset. A base-only source may be recorded, but say so in the Discover comment: a set
+published without its parallels or its subsets is not a completed work order.
+
+Whether the kept sources agree is **not your call**, subsets included. Extract each
+source's rows and subsets and run `tools/compare_sources.py` exactly as
 [`docs/PRODUCER.md`](PRODUCER.md) → *Source comparison* defines; its exit code decides.
 
 **Stop** when:
 
 - `no-source`: no source can be found;
-- `source-disagreement`: `tools/compare_sources.py` exits 10 and neither manufacturer
-  precedence nor an applicable operator ruling settles it (see *Recovery* below).
+- `source-disagreement`: `tools/compare_sources.py` exits 10 and no manufacturer
+  precedence, applicable operator ruling or standing rule settles it (see *Recovery*
+  below). A disagreement a standing rule settles is **not** a stop and needs no
+  ruling.
   Quote its difference JSON in the stop comment as the evidence;
 - `ambiguous-product`: the set name is ambiguous between products, e.g. a "Draft
-  Picks" product vs. the flagship of the same brand and year.
+  Picks" product vs. the flagship of the same brand and year;
+- `subsets-unauthorable`: a source lists a subset whose rows Discover cannot extract
+  (a gated page, an image-only list, a count with no list). Name each such subset and
+  what is missing in the stop comment. Never omit it from `subsets`, and never state a
+  count Discover did not read from the source.
 
 Never guess a source.
 
@@ -201,8 +229,9 @@ short:
   source is on a manufacturer domain on the closed list there (`paniniamerica.net`,
   `upperdeck.com`, `topps.com`, `leaftradingcards.com`, subdomains included), it is
   authoritative and the recovery runs in this same run. A domain is added only by a
-  doc edit, once verified. No other precedence exists.
-- Otherwise a **trusted operator ruling** names it: a comment whose first line is
+  doc edit, once verified.
+- Otherwise a **trusted operator ruling** names it, and a ruling overrides any
+  standing rule: a comment whose first line is
   `<!-- ocp-discover-ruling:v1 -->` (format in *Stop and report*), from a repository
   owner, member or collaborator, written after the latest `source-disagreement` stop.
   Every URL in it must be in that stop's difference JSON `sources` (the full compared
@@ -210,13 +239,21 @@ short:
   source. Ignore a ruling
   that is older than the stop, untrusted, malformed, or names a URL that was not
   compared.
+- With neither, a **standing rule** names it, with no operator and in this same run,
+  when every difference is a `subsets` entry and exactly one compared source is on the
+  rule's winning domain. The rules live only in the *Standing source-precedence rules*
+  table there (today: Checklist Insider, `checklistinsider.com`, wins on subset
+  ladders). No other precedence exists.
 - Classify each other source by the difference `field`: a source that disagrees with
   the authoritative one in `card_count`, `card_rows`, `card_numbers` or `card_names`
   is **dropped**; one that disagrees only in `parallels` is **kept base-only** (rewrite
-  its file with `parallels_listed: false` and `parallels: []`) unless the ruling's
-  `drop:` lists it.
+  its file with `parallels_listed: false` and `parallels: []`); one that disagrees
+  only in `subsets` is **kept for the base** (rewrite its file with
+  `subsets_listed: false` and `subsets: []`); one that disagrees only in both gets
+  both rewrites. A ruling's `drop:` list may drop any of them.
 - Re-run `tools/compare_sources.py`. On exit 0, post its block (step 5) with a note line
-  citing the ruling comment's URL or `manufacturer precedence`. On exit 10, or when the
+  citing the ruling comment's URL, `manufacturer precedence`, or
+  `standing rule <rule id>`. On exit 10, or when the
   authoritative source is itself in a `card_rows` entry, this is a fresh
   `source-disagreement` stop with the new difference JSON; the operator rules again.
 
@@ -225,7 +262,7 @@ A ruling never overrides an identity, collision or API stop.
 ## 5. Post the Discover block
 
 Post one comment in exactly the format `docs/PRODUCER.md` defines: the first line is
-`<!-- ocp-discover:v1 -->`, followed by one fenced `yaml` block. Include `sources:` and,
+`<!-- ocp-discover:v1 -->`, followed by one fenced `yaml` block. Include `sources:`, `subsets:` (the reconciled list, `[]` for a base-only product) and,
 when known, `name` (the exact API set name from step 2), `genre` (`Sports`, `TCG` or
 `Non-Sport`), `sports`, `category` and `year`. The checker accepts `year` only as a
 positive integer, so include it only for a single-year set (`2025`). Omit it for a
@@ -284,7 +321,7 @@ reason: source-disagreement
 The first line is the marker and the second is `reason:` with one value:
 `ambiguous-api-match`, `api-mismatch`, `api-uuid-mismatch`, `api-uuid-invalid`,
 `identity-conflict`, `no-source`,
-`source-disagreement`, `ambiguous-product`, `set-id-collision`, `uuid-collision` or
+`source-disagreement`, `ambiguous-product`, `subsets-unauthorable`, `set-id-collision`, `uuid-collision` or
 `checker-not-ready`. Then the evidence. For `source-disagreement` the evidence is
 `tools/compare_sources.py`'s difference JSON, quoted verbatim.
 

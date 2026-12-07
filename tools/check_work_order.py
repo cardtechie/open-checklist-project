@@ -17,8 +17,10 @@ can run offline and in tests.
 It never writes to GitHub. Exit 0 = ready, 10 = not ready, 2 = usage or read error.
 """
 import argparse
+import fnmatch
 import ipaddress
 import json
+import os
 import re
 import subprocess
 import sys
@@ -28,7 +30,11 @@ from urllib.parse import urlparse
 
 import yaml
 
+from data_symlinks import find_symlinks
+
 DEFAULT_REPO = "cardtechie/open-checklist-project"
+# How many symlink paths one not-ready reason names before it counts the rest.
+SYMLINK_REASON_LIMIT = 5
 WORK_ORDER_TYPE = "Work Order"
 DISCOVER_MARKER = "<!-- ocp-discover:v1 -->"
 DISCOVER_STOP_MARKER = "<!-- ocp-discover-stop:v1 -->"
@@ -74,6 +80,8 @@ UUID_IN_YAML_RE = re.compile(
     r"\buuid:\s*['\"]?([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})"
 )
 GENRES = {"Sports", "TCG", "Non-Sport"}
+# The closed set of subset types, the same values a manifest node's `type` list takes.
+SUBSET_TYPES = ("insert", "autograph", "relic", "variation")
 
 EXIT_READY, EXIT_NOT_READY, EXIT_USAGE = 0, 10, 2
 
@@ -166,18 +174,74 @@ def existing_set_ids(data_dir):
             for p in genre.iterdir() if p.is_dir()}
 
 
-def existing_uuids(data_dir):
-    """Every `uuid:` value committed anywhere under data/ (lower-cased)."""
+def set_dirs(data_dir, set_id):
+    """Every `data/<genre>/<set_id>/` directory, across all genres."""
+    root = Path(data_dir)
+    if not (set_id and root.is_dir()):
+        return []
+    return [genre / set_id for genre in root.iterdir()
+            if genre.is_dir() and (genre / set_id).is_dir()]
+
+
+def own_set_dirs(data_dir, set_id, reserved_canonical):
+    """The `data/<genre>/<set_id>/` directories that are the work order's own output.
+
+    A directory is the work order's own when its `set.yaml` top-level `uuid:` equals
+    the reserved UUID (`reserved_canonical`, lower-cased 8-4-4-4-12): the producer
+    commits the reserved UUID unchanged into the set's `set.yaml`, so a different set
+    that merely reuses the slug carries a different UUID and stays a collision. This
+    is what lets the checker run from the set's own PR branch. An unreadable,
+    malformed or non-mapping `set.yaml`, or one with no UUID yet, is not owned.
+
+    Symlinks are not handled here: `check()` rejects any symlink under `data/` before
+    it calls this, so the tree it reads holds none.
+    """
+    if not (set_id and reserved_canonical):
+        return set()
+    owned = set()
+    for d in set_dirs(data_dir, set_id):
+        try:
+            data = yaml.safe_load((d / "set.yaml").read_text(errors="replace"))
+        except (OSError, yaml.YAMLError, ValueError, TypeError, OverflowError, RecursionError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        value = data.get("uuid")
+        # The producer commits the reserved UUID unchanged, so surrounding
+        # whitespace (or any other decoration) means this is not the reserved
+        # identity: compare the value exactly as committed, never stripped.
+        if not isinstance(value, str) or not UUID_TEXT_RE.fullmatch(value):
+            continue
+        if str(uuidlib.UUID(value)) == reserved_canonical:
+            owned.add(d)
+    return owned
+
+
+def existing_uuids(data_dir, exclude_dirs=()):
+    """Every `uuid:` value committed anywhere under data/ (lower-cased).
+
+    Files under any directory in `exclude_dirs` are skipped; the reserved UUID anywhere
+    else is still found. `check()` rejects any symlink under `data/` before it calls
+    this, so the plain walk never meets one.
+    """
     found = set()
     root = Path(data_dir)
     if not root.is_dir():
         return found
-    for path in root.rglob("*.y*ml"):
-        try:
-            text = path.read_text(errors="replace")
-        except OSError:
+    excluded = [Path(d) for d in exclude_dirs]
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames.sort()
+        d = Path(dirpath)
+        if any(d.is_relative_to(x) for x in excluded):
             continue
-        found.update(m.lower() for m in UUID_IN_YAML_RE.findall(text))
+        for name in sorted(filenames):
+            if not fnmatch.fnmatch(name, "*.y*ml"):
+                continue
+            try:
+                text = (d / name).read_text(errors="replace")
+            except OSError:
+                continue
+            found.update(m.lower() for m in UUID_IN_YAML_RE.findall(text))
     return found
 
 
@@ -305,6 +369,45 @@ def reserve_stop_summary(body):
     return f"{m.group(1)}: {line}" if m else line
 
 
+_ABSENT = object()
+
+
+def parse_subsets(raw, reasons):
+    """Validate the Discover block's `subsets:` list and return it normalized.
+
+    The key is required: a block without it says nothing about the product's inserts,
+    autographs and relics, which is how a base-plus-parallels set once passed as done.
+    A base-only product states that explicitly with `subsets: []`.
+    """
+    if raw is _ABSENT:
+        reasons.append("discover block has no subsets (a base-only product says `subsets: []`)")
+        return []
+    if not isinstance(raw, list):
+        reasons.append("discover block subsets must be a list")
+        return []
+    out, seen = [], set()
+    for n, x in enumerate(raw, 1):
+        if not isinstance(x, dict):
+            reasons.append(f"subset {n} is not a mapping")
+            continue
+        name = x.get("name")
+        if not (isinstance(name, str) and name.strip()):
+            reasons.append(f"subset {n} name must be a non-empty string")
+        elif " ".join(name.split()).casefold() in seen:
+            reasons.append(f"subset {n} name {name!r} repeats an earlier subset")
+        else:
+            seen.add(" ".join(name.split()).casefold())
+        if x.get("type") not in SUBSET_TYPES:
+            reasons.append(f"subset {n} type must be one of {list(SUBSET_TYPES)}")
+        if not is_positive_int(x.get("card_count")):
+            reasons.append(f"subset {n} card_count must be a positive integer")
+        if not isinstance(x.get("parallels_listed"), bool):
+            reasons.append(f"subset {n} parallels_listed must be true or false")
+        out.append({"name": name, "type": x.get("type"), "card_count": x.get("card_count"),
+                    "parallels_listed": x.get("parallels_listed")})
+    return out
+
+
 def parse_discover(body, reasons):
     """Parse one Discover block body into a dict, appending reasons on failure."""
     m = FENCE_RE.search(body)
@@ -342,6 +445,8 @@ def parse_discover(body, reasons):
                 reasons.append(f"source {n} parallels_listed must be true or false")
             entry["parallels_listed"] = s["parallels_listed"]
         out["sources"].append(entry)
+
+    out["subsets"] = parse_subsets(data.get("subsets", _ABSENT), reasons)
 
     for key in ("name", "genre"):
         if key in data and not (isinstance(data[key], str) and data[key].strip()):
@@ -430,26 +535,24 @@ def check(payload, data_dir="data"):
     if issue_type_name(issue) != WORK_ORDER_TYPE:
         reasons.append(f"issue type is not '{WORK_ORDER_TYPE}' (got: {issue_type_name(issue)})")
 
-    # 2. set_id: present, a slug, no existing data dir.
-    # The pinned value is checked as written: the producer may not edit pinned
-    # fields, so surrounding whitespace is refused rather than silently stripped.
-    set_id = field_value(payload.get("field_values"), FIELD_SET_ID)
-    set_id = set_id if isinstance(set_id, str) else None
-    if not (set_id and set_id.strip()):
-        set_id = None
-        reasons.append("pinned field set_id is empty")
-    elif set_id != set_id.strip():
-        reasons.append(f"set_id {set_id!r} has surrounding whitespace")
-    elif not SLUG_RE.match(set_id):
-        reasons.append(f"set_id '{set_id}' is not a lowercase slug")
-    elif set_id in existing_set_ids(data_dir):
-        reasons.append(f"set_id '{set_id}' already has a data directory")
+    # Any symlink under data/ is an error, so the data tree is not scanned for
+    # collisions: nothing is read through a link, and the verdict is not ready anyway.
+    symlinks = find_symlinks(data_dir)
+    if symlinks:
+        listed = ", ".join(str(p) for p in symlinks[:SYMLINK_REASON_LIMIT])
+        more = len(symlinks) - SYMLINK_REASON_LIMIT
+        reasons.append(f"symlink under {data_dir}/ ({len(symlinks)} found; not allowed): {listed}"
+                       + (f", and {more} more" if more > 0 else ""))
 
-    # 3. Reserved set UUID: present, a valid UUID, not already used.
+    # 3 is validated before 2: deciding whether an existing set directory is the work
+    # order's own output needs the reserved UUID. Reasons keep their original order.
+    # Reserved set UUID: present, a valid UUID, not already used.
     raw_uuid = field_value(payload.get("field_values"), FIELD_UUID)
     reserved = None
+    canonical = None
+    uuid_reasons = []
     if not (isinstance(raw_uuid, str) and raw_uuid.strip()):
-        reasons.append("pinned field Reserved set UUID is empty")
+        uuid_reasons.append("pinned field Reserved set UUID is empty")
     else:
         # The producer commits the reserved UUID unchanged, so the verdict returns the
         # field text as written (only trimmed) and canonicalizes solely to compare for
@@ -461,11 +564,40 @@ def check(payload, data_dir="data"):
                 raise ValueError(text)
             canonical = str(uuidlib.UUID(text))
         except ValueError:
-            reasons.append(f"Reserved set UUID '{text}' is not a valid UUID")
+            uuid_reasons.append(f"Reserved set UUID '{text}' is not a valid UUID")
         else:
             reserved = text
-            if canonical in existing_uuids(data_dir):
-                reasons.append(f"Reserved set UUID {reserved} is already used under {data_dir}/")
+
+    # 2. set_id: present, a slug, no existing data dir other than the work order's own.
+    # The pinned value is checked as written: the producer may not edit pinned
+    # fields, so surrounding whitespace is refused rather than silently stripped.
+    set_id = field_value(payload.get("field_values"), FIELD_SET_ID)
+    set_id = set_id if isinstance(set_id, str) else None
+    owned = set()
+    if not (set_id and set_id.strip()):
+        set_id = None
+        reasons.append("pinned field set_id is empty")
+    elif set_id != set_id.strip():
+        reasons.append(f"set_id {set_id!r} has surrounding whitespace")
+    elif not SLUG_RE.match(set_id):
+        reasons.append(f"set_id '{set_id}' is not a lowercase slug")
+    elif not symlinks and set_id in existing_set_ids(data_dir):
+        # Run from the set's own PR branch, the set's directory already exists. It is
+        # not a collision only when exactly one directory of that name exists and its
+        # set.yaml carries the reserved UUID (#121). A second directory with the same
+        # set_id is a collision even when it carries the reserved UUID too, and then
+        # nothing is owned, so the UUID check below reports that reuse as well.
+        dirs = set_dirs(data_dir, set_id)
+        owned = own_set_dirs(data_dir, set_id, canonical)
+        if len(dirs) != 1 or dirs[0] not in owned:
+            owned = set()
+            reasons.append(f"set_id '{set_id}' already has a data directory")
+
+    # 3. The UUID collision check skips the work order's own set directories only; the
+    # reserved UUID anywhere else is still a collision.
+    if canonical is not None and not symlinks and canonical in existing_uuids(data_dir, exclude_dirs=owned):
+        uuid_reasons.append(f"Reserved set UUID {reserved} is already used under {data_dir}/")
+    reasons.extend(uuid_reasons)
 
     # 4. Exactly one effective Discover block (last-written trusted one wins), not revoked
     # by a Discover stop or a reservation stop. A trusted `<!-- ocp-discover-stop:v1 -->`
@@ -527,6 +659,8 @@ def check(payload, data_dir="data"):
         "category": discover.get("category") if discover else None,
         "year": discover.get("year") if discover else None,
         "sources": discover.get("sources") if discover else [],
+        # Every subset the set must carry to be done; [] means a base-only product.
+        "subsets": discover.get("subsets") if discover else [],
         # Informational: the newest trusted operator ruling on a source-disagreement
         # stop. It never changes `reasons` or `ready`.
         "ruling": effective_ruling(comments),
