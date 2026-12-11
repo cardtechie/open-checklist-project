@@ -1,5 +1,5 @@
-"""Tests for the `base: false` (parallel-only row) coverage check in tools/validate.py
-(stdlib unittest; fixtures built in temp dirs)."""
+"""Tests for tools/validate.py: the `base: false` (parallel-only row) coverage check,
+symlink rejection, and the category-vs-sports check (stdlib unittest; fixtures built in temp dirs)."""
 import io
 import sys
 import tempfile
@@ -181,6 +181,22 @@ class SymlinkRejectionTest(unittest.TestCase):
         link.symlink_to(self.data, target_is_directory=True)
         rc, out = self.run_main(link)
         self.assertEqual(rc, 1, out)
+
+
+class CategoryRepeatsSportTests(unittest.TestCase):
+    def test_equal_values_flagged(self):
+        self.assertEqual(v.category_repeats_sport({"category": ["Baseball"], "sports": ["Baseball"]}), ["Baseball"])
+
+    def test_case_insensitive_match_flagged(self):
+        self.assertEqual(v.category_repeats_sport({"category": ["football"], "sports": ["Football"]}), ["football"])
+
+    def test_league_passes(self):
+        self.assertEqual(v.category_repeats_sport({"category": ["MLB"], "sports": ["Baseball"]}), [])
+
+    def test_missing_or_non_list_fields_do_not_crash(self):
+        for doc in (None, {}, {"category": "MLB", "sports": ["Baseball"]},
+                    {"category": ["MLB"], "sports": None}, {"category": [1], "sports": [2]}):
+            self.assertEqual(v.category_repeats_sport(doc), [])
 
 
 if __name__ == "__main__":
