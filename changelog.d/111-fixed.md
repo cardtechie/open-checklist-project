@@ -1,1 +1,1 @@
-- **[Issue #111]** Require `category` to be the licensing league, never the sport, in the producer contract and validator.
+- **[Issue #111]** Require `category` to be the league the subjects play in, never the sport, in the producer contract and validator.

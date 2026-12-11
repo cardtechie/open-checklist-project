@@ -52,7 +52,7 @@ start.
    Optional keys, used when present:
    - `name`: the **exact** Trading Card API set name, when the set already exists there;
    - `genre` (`Sports`, `TCG` or `Non-Sport`), `sports` (list), `category` (list; the
-     licensing league or body such as `MLB` or `NCAA`, never the sport) and `year`;
+     league the subjects play in, such as `MLB` or `NCAA`, never the sport) and `year`;
    - per source, `parallels_listed: true|false`.
 
    If there is more than one block, the **newest** one wins. Only a block written by a
@@ -457,9 +457,10 @@ set (`baseball`, `football`) and the genre in lower case otherwise (`tcg`, `non-
   - `name` comes from the Discover block's `name`. If the block has none, use the title
     minus `[Work Order] `.
   - `genre`, `sports`, `category` and `years` come from the block or the source.
-    `category` is the licensing league or body the product is issued under (`MLB`, `NFL`,
-    `NBA`, `NHL`, `NCAA`, `USA Baseball`), read from the licence statement on the source
-    or the Discover block. It is **never the sport**: `[Football]` is wrong for a college
+    `category` is the league the subjects play in (`MLB`, `NFL`, `NBA`, `NHL`, `NCAA`,
+    `USA Baseball`), taken from the Discover block or the source. It is not the licensing
+    body: a Panini baseball set is `[MLB]` even though Panini holds only an MLBPA licence.
+    It is **never the sport**: `[Football]` is wrong for a college
     football product, which is `[NCAA]`. `tools/validate.py` fails a set whose `category`
     repeats a `sports` value.
   - `source.name` and `source.url` record the source.

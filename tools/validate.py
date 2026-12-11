@@ -189,7 +189,7 @@ def iter_nodes(manifest):
 def category_repeats_sport(set_yaml):
     """Return the `category` values that merely repeat a `sports` value (case-insensitive).
 
-    `category` is the licensing league or body (MLB, NFL, NCAA), never the sport.
+    `category` is the league the subjects play in (MLB, NFL, NCAA), never the sport.
     Non-list or non-string fields are ignored; the schema check reports those.
     """
     if not isinstance(set_yaml, dict):
@@ -220,8 +220,8 @@ def validate_v03(set_dir, schemas, rep):
     repeated = category_repeats_sport(set_yaml)
     if repeated:
         rep.err(f"{where}/set.yaml",
-                f"category {repeated} repeats the sport; category must be the licensing "
-                "league or body (e.g. MLB, NFL, NCAA), never the sport (docs/PRODUCER.md)")
+                f"category {repeated} repeats the sport; category must be the league "
+                "the subjects play in (e.g. MLB, NFL, NCAA), never the sport (docs/PRODUCER.md)")
 
     # set_id agreement (set.yaml <-> manifest <-> directory name)
     if set_yaml.get("set_id") != manifest.get("set_id"):
