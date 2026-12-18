@@ -1,0 +1,1 @@
+- **[Issue #150]** Set the Sacramento State Hornets team ref on 2025 Panini Prizm Draft Picks card #16.
