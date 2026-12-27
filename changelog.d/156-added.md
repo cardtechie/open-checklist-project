@@ -1,0 +1,1 @@
+- **[Issue #156]** Add an MIT licence for code and schemas and a CC BY 4.0 licence for checklist data.
