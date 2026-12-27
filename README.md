@@ -61,4 +61,5 @@ PRs touching `data/` also get an advisory computed review report; run it locally
 
 ## License
 
-Open data is licensed under Creative Commons (TBD). Schema and code under MIT.
+- **Data** in [`data/`](data/) is licensed under [Creative Commons Attribution 4.0 International (CC BY 4.0)](https://creativecommons.org/licenses/by/4.0/). See [`data/LICENSE`](data/LICENSE). Attribute it as: *Open Checklist Project, openchecklistproject.org*.
+- **Code, tools and schemas** are licensed under the MIT License. See [`LICENSE`](LICENSE).
