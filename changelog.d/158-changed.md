@@ -1,0 +1,1 @@
+- **[Issue #158]** Stamp the reported head SHA in the review report comment.
