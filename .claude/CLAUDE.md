@@ -117,8 +117,10 @@ the `<!-- ocp-discover:v1 -->` source block. It never guesses a source or overwr
 ## Producing a set
 
 Unattended Source → Normalize for a work order follows the Stage A producer contract,
-[`docs/PRODUCER.md`](../docs/PRODUCER.md), and is run by the
-[`produce-set`](skills/produce-set/SKILL.md) skill, which only points at the doc. `tools/check_work_order.py <n>` decides
+[`docs/PRODUCER.md`](../docs/PRODUCER.md). The default producer is the set-pipeline-runner
+add-set workflow, which writes the set with tradingcardapi-tools `ocp:author`. The
+[`produce-set`](skills/produce-set/SKILL.md) skill runs the agent fallback for a source the
+converter cannot handle, and only points at the doc. `tools/check_work_order.py <n>` decides
 whether a work order is Ready (exit 0 ready, 10 not ready). The producer never invents rows
 to make a count match. A mismatch is a stop that comments on the work order, never a PR.
 

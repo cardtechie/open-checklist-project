@@ -10,16 +10,38 @@ from Discover to Validate. This job covers `Source` and `Normalize`. `Discover`,
 makes a work order Ready, is a separate job (#78) with its own contract,
 [`docs/DISCOVER.md`](DISCOVER.md). Merge, Expand and Sync are downstream.
 
-**There is no converter.** `tools/validate.py` is the gate, and all eight merged v0.3 sets
-were hand-authored. The producer is an agent following this document. It writes
-`set.yaml`, `manifest.yaml` and `checklists/*.yaml` directly against the
-[v0.3 schemas](../schemas/README.md). The only code is the precondition check
-(`tools/check_work_order.py`), which decides whether the job may start.
+**The default producer is a converter.** The **add-set** workflow in
+[cardtechie/set-pipeline-runner](https://github.com/cardtechie/set-pipeline-runner) fetches
+the source, parses it, and writes `set.yaml`, `manifest.yaml` and `checklists/*.yaml` with
+the tradingcardapi-tools `ocp:author` command, against the
+[v0.3 schemas](../schemas/README.md). It then opens one pull request for the set, carrying
+a `Run-Id:` trailer. `tools/validate.py` is still the gate, and the precondition check
+(`tools/check_work_order.py`) still decides whether the job may start.
 
-This document is agent-neutral: any agent (Claude Code, Codex or another) runs the job by
-following it, starting from [`AGENTS.md`](../AGENTS.md). The Claude Code entrypoint is the
-[`produce-set` skill](../.claude/skills/produce-set/SKILL.md), which only points here and
-adds no rule of its own.
+An agent writing the files by hand is the **fallback**, for a source that no parser or
+model fallback handles. The [Procedure](#procedure) below is that fallback path. The
+converter meets the same contract: the precondition, the stop cases, the hard rules and the
+"done when" conditions apply to both.
+
+### Converter path
+
+1. **Fetch.** The source is fetched outside this repository. The raw source (spreadsheet,
+   HTML) is never committed.
+2. **Parse.** The source is parsed into checklist rows.
+3. **Author.** `ocp:author` writes the set's files under `data/<dir>/<set_id>/` and nothing
+   else, using the work order's reserved UUID.
+4. **Pull request.** The commit carries a `Run-Id:` trailer naming the workflow run, and
+   the PR references the work order.
+
+The OCP merge is the only approval: nothing loads the Trading Card API except from merged
+OCP files. What happens after the PR opens (waiting for Validate Data, player and team
+matching, the merge) and the **sync-set** workflow that runs on a push to `main` are owned
+by set-pipeline-runner, and are described there rather than here.
+
+The agent fallback is agent-neutral: any agent (Claude Code, Codex or another) runs it by
+following this document, starting from [`AGENTS.md`](../AGENTS.md). The Claude Code
+entrypoint is the [`produce-set` skill](../.claude/skills/produce-set/SKILL.md), which only
+points here and adds no rule of its own.
 
 ## Precondition
 
@@ -427,6 +449,10 @@ comparison, so the comparator exits 0. Discover posts the printed block (A with 
 ladder, B base-only) with a note line citing the ruling's URL.
 
 ## Procedure
+
+This is the **agent fallback**: an agent runs it by hand only when the
+[converter path](#converter-path) cannot handle the source. Every step, stop case and hard
+rule below still binds the converter's output.
 
 **Input.** The input is a self-describing work-order ref:
 `cardtechie/open-checklist-project#<n>` or the issue URL. Reject anything else, including
