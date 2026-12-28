@@ -1,0 +1,1 @@
+- **[Issue #155]** Describe the add-set `ocp:author` converter as the default producer in PRODUCER.md, with agent hand-authoring as the fallback.
